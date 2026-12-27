@@ -267,47 +267,45 @@ def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
+def load_checkpoint_state(
+    ckpt_path: str | Path,
+    map_location: str | torch.device = "cpu",
+) -> tuple[dict[str, torch.Tensor], dict[str, object]]:
+    """Load state dict and embedded metadata from a ``.pt`` or ``.safetensors`` file."""
+    path = Path(ckpt_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Checkpoint file not found: {path}")
+    if path.suffix == ".safetensors":
+        from safetensors.torch import load_file
+
+        return dict(load_file(str(path), device=str(map_location))), {}
+
+    payload = torch.load(str(path), map_location=map_location, weights_only=False)
+    if not isinstance(payload, Mapping):
+        raise TypeError(f"Unsupported checkpoint format in {path}")
+    for key in ("model_state_dict", "state_dict"):
+        if isinstance(payload.get(key), Mapping):
+            return dict(payload[key]), {k: v for k, v in payload.items() if k != key}
+    if all(isinstance(v, torch.Tensor) for v in payload.values()):
+        return dict(payload), {}
+    raise ValueError(f"Could not locate model state dict in checkpoint {path}.")
+
+
 def load_warm_start_weights(
     model: nn.Module,
     ckpt_path: str | Path,
     map_location: str | torch.device = "cpu",
     skip_prefixes: Sequence[str] = ("seg_head.",),
 ) -> tuple[list[str], list[str]]:
-    """Load matching encoder/decoder weights from a checkpoint or safetensors file.
-
-    Skips ``seg_head.*`` (and any tensor whose shape does not match) so weights
-    can transfer cleanly across tasks with different numbers of classes.
-    
-    Returns:
-        Tuple of (loaded_keys, skipped_keys).
-    """
-    path = Path(ckpt_path)
-    state: Mapping[str, torch.Tensor]
-    if path.suffix == ".safetensors":
-        from safetensors.torch import load_file
-
-        state = load_file(str(path), device=str(map_location))
-    else:
-        raw = torch.load(str(path), map_location=map_location, weights_only=False)
-        if isinstance(raw, Mapping) and "model_state_dict" in raw:
-            state = raw["model_state_dict"]
-        elif isinstance(raw, Mapping) and "state_dict" in raw:
-            state = raw["state_dict"]
-        elif isinstance(raw, Mapping):
-            state = raw
-        else:
-            raise TypeError(f"Unsupported checkpoint format in {path}")
-
+    """Load matching encoder/decoder weights from a checkpoint or safetensors file."""
+    state, _ = load_checkpoint_state(ckpt_path, map_location=map_location)
     model_state = model.state_dict()
     loaded_keys: list[str] = []
     skipped_keys: list[str] = []
     filtered: dict[str, torch.Tensor] = {}
 
     for key, value in state.items():
-        if any(key.startswith(prefix) for prefix in skip_prefixes):
-            skipped_keys.append(key)
-            continue
-        if key not in model_state or model_state[key].shape != value.shape:
+        if any(key.startswith(prefix) for prefix in skip_prefixes) or key not in model_state or model_state[key].shape != value.shape:
             skipped_keys.append(key)
             continue
         filtered[key] = value

@@ -1,25 +1,16 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
+import cc3d
 import numpy as np
-
-try:
-    import cc3d
-
-    HAS_CC3D = True
-except ImportError:
-    cc3d = None
-    HAS_CC3D = False
-
 
 DEFAULT_MIN_VOLUME_MM3_BY_TASK: dict[str, float] = {
     "abdomen14": 337.5,
     "spine26": 0.0,
     "thorax7": 0.0,
 }
-
-CONNECTIVITY_26_STRUCTURE = np.ones((3, 3, 3), dtype=np.int8)
 
 
 def get_default_min_volume_mm3(task: str) -> float:
@@ -34,46 +25,7 @@ def compute_min_voxels(min_volume_mm3: float, spacing: Sequence[float]) -> float
     sx, sy, sz = (float(spacing[0]), float(spacing[1]), float(spacing[2]))
     if sx <= 0.0 or sy <= 0.0 or sz <= 0.0:
         raise ValueError(f"Voxel spacing values must be positive, got {spacing!r}.")
-    if min_volume_mm3 <= 0.0:
-        return 0.0
-    return float(min_volume_mm3) / (sx * sy * sz)
-
-
-def connected_components_26(binary_mask: np.ndarray) -> tuple[np.ndarray, int]:
-    """Run 26-connectivity 3D connected-component labeling on a binary mask."""
-    if binary_mask.ndim != 3:
-        raise ValueError(f"Expected a 3D binary mask, got shape {binary_mask.shape}.")
-    mask_bool = np.asarray(binary_mask, dtype=bool)
-    if not mask_bool.any():
-        return np.zeros(mask_bool.shape, dtype=np.int32), 0
-
-    if HAS_CC3D and cc3d is not None:
-        labeled, num_features = cc3d.connected_components(
-            mask_bool,
-            connectivity=26,
-            return_N=True,
-        )
-        return labeled, int(num_features)
-
-    from scipy import ndimage
-
-    labeled, num_features = ndimage.label(mask_bool, structure=CONNECTIVITY_26_STRUCTURE)
-    return labeled, int(num_features)
-
-
-def get_foreground_classes(
-    label_map: np.ndarray,
-    num_classes: int | None = None,
-) -> list[int]:
-    """Return sorted foreground class IDs present in ``label_map``."""
-    if num_classes is not None:
-        max_class = int(num_classes) - 1
-        if max_class < 1:
-            return []
-        present = np.unique(label_map)
-        return [int(c) for c in present if 1 <= int(c) <= max_class]
-    present = np.unique(label_map)
-    return [int(c) for c in present if int(c) >= 1]
+    return 0.0 if min_volume_mm3 <= 0.0 else float(min_volume_mm3) / (sx * sy * sz)
 
 
 def filter_small_components(
@@ -83,38 +35,24 @@ def filter_small_components(
     num_classes: int | None = None,
     in_place: bool = False,
 ) -> np.ndarray:
-    """Remove 26-connected foreground components smaller than ``min_volume_mm3``.
-
-    Components with voxel count strictly less than ``min_volume_mm3 / (sx * sy * sz)``
-    are zeroed out. Multiple valid components per class are always preserved
-    (never enforces keep-largest-only).
-    """
+    """Remove 26-connected foreground components smaller than ``min_volume_mm3``."""
     if label_map.ndim != 3:
         raise ValueError(f"Expected a 3D label map, got shape {label_map.shape}.")
-
     out = label_map if in_place else np.array(label_map, copy=True)
-    if min_volume_mm3 <= 0.0:
-        return out
-
     min_voxels = compute_min_voxels(min_volume_mm3, spacing)
     if min_voxels <= 0.0:
         return out
 
-    classes = get_foreground_classes(out, num_classes=num_classes)
-    for cls_id in classes:
-        mask = out == cls_id
-        if not mask.any():
-            continue
-        labeled, num_features = connected_components_26(mask)
-        if num_features == 0:
-            continue
-        counts = np.bincount(labeled.ravel())
-        remove_ids = counts < min_voxels
-        remove_ids[0] = False
-        if remove_ids.any():
-            out[remove_ids[labeled]] = 0
+    threshold = math.ceil(min_voxels)
+    if num_classes is not None and out.size > 0 and int(out.max()) >= int(num_classes):
+        keep_extra = out >= int(num_classes)
+        saved_extra = out[keep_extra].copy()
+        out[keep_extra] = 0
+        out = cc3d.dust(out, threshold=threshold, connectivity=26, in_place=True)
+        out[keep_extra] = saved_extra
+        return out
 
-    return out
+    return cc3d.dust(out, threshold=threshold, connectivity=26, in_place=in_place)
 
 
 def keep_largest_component(
@@ -122,28 +60,18 @@ def keep_largest_component(
     num_classes: int | None = None,
     in_place: bool = False,
 ) -> np.ndarray:
-    """Retain only the largest 26-connected component per foreground class.
-
-    Provided strictly for ablation experiments (e.g., demonstrating why
-    keep-largest-only hurts ``spine26`` compared with physical-volume filtering).
-    """
+    """Retain only the largest 26-connected component per foreground class (ablation helper)."""
     if label_map.ndim != 3:
         raise ValueError(f"Expected a 3D label map, got shape {label_map.shape}.")
-
     out = label_map if in_place else np.array(label_map, copy=True)
-    classes = get_foreground_classes(out, num_classes=num_classes)
-    for cls_id in classes:
-        mask = out == cls_id
-        if not mask.any():
+    max_class = int(num_classes) - 1 if num_classes is not None else None
+    for cls_id in np.unique(out):
+        cid = int(cls_id)
+        if cid < 1 or (max_class is not None and cid > max_class):
             continue
-        labeled, num_features = connected_components_26(mask)
-        if num_features <= 1:
-            continue
-        counts = np.bincount(labeled.ravel())
-        counts[0] = 0
-        largest_id = int(np.argmax(counts))
-        out[mask & (labeled != largest_id)] = 0
-
+        mask = out == cid
+        largest = cc3d.largest_k(mask, k=1, connectivity=26, binary_image=True)
+        out[mask & ~largest] = 0
     return out
 
 

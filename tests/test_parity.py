@@ -11,31 +11,19 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fennecseg.augment import (
-    AugmentConfig,
-    GPUAugmentation3D,
-    apply_intensity_augmentations,
-    apply_random_affine_3d,
-    build_rotation_matrix_3d,
-    sample_affine_theta,
-)
-from fennecseg.cli import build_parser
+from fennecseg.augment import AugmentConfig, GPUAugmentation3D
 from fennecseg.cli import main as cli_main
 from fennecseg.inference import (
     InferenceConfig,
     argmax_cropped_logits,
     assemble_full_logits_slice,
-    build_gaussian_weight_map,
     compute_body_bbox,
     compute_resampled_shape,
-    compute_tile_starts,
     needs_resampling,
     normalize_hu,
-    pad_to_min_size,
     predict_array,
     resample_logits_slabwise_to_argmax,
     sliding_window_inference,
-    unpad_volume,
 )
 from fennecseg.io_utils import (
     affine_lps_to_ras,
@@ -68,24 +56,27 @@ from fennecseg.registry import (
     load_package,
     parse_model_spec,
 )
+from scripts.benchmark import format_sweep_table, summarize_timings
 from scripts.eval_metrics import (
     aggregate_dataset_metrics,
     compute_binary_dice,
     compute_binary_nsd,
     evaluate_scan_pair,
+    format_metrics_table,
 )
 from scripts.export_package import export_package
 from training.dataset import (
-    compute_class_locations,
-    extract_padded_patch,
+    CaseRecord,
+    TotalSegmentatorDataset,
+    build_fg_class_ratios,
     load_task_spec,
-    sample_patch_start,
 )
 from training.scheduler import (
     WallClockPolyScheduler,
     build_optimizer,
     compute_poly_lr,
 )
+from training.train import TrainConfig, run_training
 
 TASKS_YAML = Path(__file__).resolve().parent.parent / "configs" / "tasks.yaml"
 
@@ -260,30 +251,17 @@ def test_body_bbox_and_empty_fallback() -> None:
     assert compute_body_bbox(empty, threshold=-500.0, margin=4) == ((0, 10), (0, 12), (0, 14))
 
 
-def test_normalize_pad_unpad_and_tiles() -> None:
+def test_normalize_and_sliding_window_small_volume() -> None:
     hu = torch.tensor([-2000.0, 0.0, 2000.0], dtype=torch.float32)
     norm = normalize_hu(hu, (-1000.0, 1000.0), mean=0.0, std=500.0)
     assert torch.allclose(norm, torch.tensor([-2.0, 0.0, 2.0]))
 
+    # Verify MONAI sliding_window_inference pads & crops back cleanly when volume < window_size.
+    model = ResidualEncoderUNet3D(in_channels=1, num_classes=3, channels=(8, 16), blocks_per_stage=(1, 1), strides=(1, 2)).eval()
     vol = torch.randn(10, 14, 18)
-    padded, pads = pad_to_min_size(vol, (16, 16, 16), pad_value=-1.0)
-    assert padded.shape == (16, 16, 18)
-    unpadded = unpad_volume(padded.unsqueeze(0), pads).squeeze(0)
-    assert torch.equal(unpadded, vol)
-
-    starts = compute_tile_starts(300, 160, 0.8)
-    assert starts[0] == 0
-    assert starts[-1] == 300 - 160
-    assert starts == [0, 128, 140]
-
-
-def test_gaussian_weight_map_bounds() -> None:
-    w = build_gaussian_weight_map((16, 16, 16), device=torch.device("cpu"), dtype=torch.float32)
-    assert w.shape == (16, 16, 16)
-    assert float(w.min()) >= 1e-4 - 1e-7
-    assert float(w.max()) == pytest.approx(1.0, abs=1e-5)
-    # Center must dominate corners.
-    assert float(w[8, 8, 8]) > float(w[0, 0, 0])
+    logits = sliding_window_inference(model, vol, num_classes=3, window_size=(16, 16, 16), step_size=0.8, use_amp=False)
+    assert logits.shape == (3, 10, 14, 18)
+    assert torch.isfinite(logits).all()
 
 
 def test_slabwise_resampling_matches_full_volume() -> None:
@@ -389,14 +367,8 @@ def test_postprocess_26_connectivity_diagonal() -> None:
 
 
 def test_augmentations_no_flipping_and_shapes() -> None:
-    rot = build_rotation_matrix_3d(0.2, -0.1, 0.3, device=torch.device("cpu"))
-    assert torch.allclose(rot @ rot.T, torch.eye(3), atol=1e-5)
-    assert float(torch.det(rot).item()) == pytest.approx(1.0, abs=1e-5)
-
-    theta = sample_affine_theta(8, (-15.0, 15.0), (0.8, 1.2), device=torch.device("cpu"))
-    assert theta.shape == (8, 3, 4)
-    for i in range(8):
-        assert float(torch.det(theta[i, :, :3]).item()) > 0.0
+    with pytest.raises(ValueError, match="strictly positive"):
+        GPUAugmentation3D(AugmentConfig(scale_range=(-0.5, 1.2)))
 
     images = torch.randn(2, 1, 16, 16, 16)
     targets = torch.randint(0, 3, (2, 16, 16, 16))
@@ -406,10 +378,8 @@ def test_augmentations_no_flipping_and_shapes() -> None:
     assert aug_tgt is not None and aug_tgt.shape == targets.shape
     assert aug_tgt.dtype == targets.dtype
 
-    img_only, tgt_none = apply_random_affine_3d(images, None, prob=1.0)
+    img_only, tgt_none = aug(images, None)
     assert img_only.shape == images.shape and tgt_none is None
-    noisy = apply_intensity_augmentations(images, mult_scale_prob=1.0, shift_prob=1.0, noise_prob=1.0)
-    assert noisy.shape == images.shape
 
 
 def test_wall_clock_poly_scheduler_and_resume() -> None:
@@ -552,35 +522,104 @@ def test_registry_parse_and_export_round_trip(tmp_path: Path) -> None:
     assert pred.shape == (16, 16, 16)
 
 
-def test_dataset_task_spec_and_patch_sampler() -> None:
+def test_dataset_task_spec_and_patch_sampler(tmp_path: Path) -> None:
     pytest.importorskip("yaml")
     spec = load_task_spec(TASKS_YAML, "abdomen14")
     assert spec.num_classes == 15
     assert spec.min_volume_mm3 == 337.5
     assert len(spec.weak_organs) == 7
 
-    label = np.zeros((32, 32, 32), dtype=np.int16)
-    label[12:18, 12:18, 12:18] = 3
-    image = np.zeros((32, 32, 32), dtype=np.float32)
-    locs = compute_class_locations(label, num_classes=15)
-    assert 3 in locs and len(locs[3]) > 0
+    ratios = build_fg_class_ratios(spec.num_classes, class_weights=spec.sampling_weights)
+    assert len(ratios) == spec.num_classes
+    assert ratios[0] == 0.0 and all(r > 0.0 for r in ratios[1:])
 
-    start = sample_patch_start(label.shape, (16, 16, 16), locs, fg_prob=1.0)
-    img_p, lbl_p = extract_padded_patch(image, label, start, (16, 16, 16))
-    assert img_p.shape == (16, 16, 16)
+    case_dir = tmp_path / "case_001"
+    case_dir.mkdir()
+    img = np.zeros((24, 24, 24), dtype=np.float32)
+    lbl = np.zeros((24, 24, 24), dtype=np.int16)
+    lbl[8:16, 8:16, 8:16] = 3
+    np.save(case_dir / "ct.npy", img)
+    np.save(case_dir / "label.npy", lbl)
+    record = CaseRecord(case_id="case_001", image_path=case_dir / "ct.npy", label_path=case_dir / "label.npy")
+
+    ds = TotalSegmentatorDataset([record], spec, patch_size=(16, 16, 16), fg_prob=1.0, cache_in_memory=True)
+    img_p, lbl_p = ds[0]
+    assert img_p.shape == (1, 16, 16, 16)
     assert lbl_p.shape == (16, 16, 16)
+    assert int((lbl_p == 3).sum().item()) > 0
+
+    # Verify 50/50 split works cleanly with fg_prob=0.5 even when only 1 of 14 classes is present.
+    ds_half = TotalSegmentatorDataset([record], spec, patch_size=(16, 16, 16), fg_prob=0.5, cache_in_memory=True)
+    img_h, lbl_h = ds_half[0]
+    assert img_h.shape == (1, 16, 16, 16) and lbl_h.shape == (16, 16, 16)
 
 
-def test_cli_parser_and_list_models(capsys: pytest.CaptureFixture[str]) -> None:
-    parser = build_parser()
-    args = parser.parse_args(["list-models", "--json"])
-    assert args.command == "list-models"
+def test_cli_list_models_and_tables(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli_main(["list-models", "--json"]) == 0
     captured = capsys.readouterr()
     data = json.loads(captured.out)
     assert "abdomen14" in data
     assert "spine26" in data
     assert "thorax7" in data
+
+    summary = summarize_timings([{"read_s": 0.1, "infer_s": 0.5, "postprocess_s": 0.05, "write_s": 0.1, "total_s": 0.75}])
+    assert summary["mean_total_s"] == pytest.approx(0.75)
+    tbl = format_sweep_table(
+        {
+            "task": "abdomen14",
+            "version": "0.3.0",
+            "num_scans": 1,
+            "reference_spacing": 1.5,
+            "results": [{"min_voxels": 100, "min_volume_mm3": 337.5, "mean_filter_s": 0.02, "overall": {"dice": 0.884, "nsd_2mm": 0.900, "nsd_3mm": 0.936}}],
+            "best": {"min_voxels": 100, "min_volume_mm3": 337.5, "overall": {"dice": 0.884}},
+        }
+    )
+    assert "337.5" in tbl and "0.8840" in tbl
+
+    mtbl = format_metrics_table({"task": "abdomen14", "split": "test", "num_scans": 1, "included_structure_count": 1, "per_structure": {"spleen": {"scans": 1, "dice": 0.96, "nsd_2mm": 0.95, "nsd_3mm": 0.98, "included_in_mean": True}}, "overall": {"dice": 0.96, "nsd_2mm": 0.95, "nsd_3mm": 0.98}})
+    assert "spleen" in mtbl and "MEAN" in mtbl
+
+
+def test_accelerate_training_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import training.train as train_mod
+
+    monkeypatch.setattr(
+        train_mod,
+        "ResidualEncoderUNet3D",
+        lambda num_classes: ResidualEncoderUNet3D(
+            in_channels=1, num_classes=num_classes, channels=(8, 16), blocks_per_stage=(1, 1), strides=(1, 2)
+        ),
+    )
+    data_root = tmp_path / "data"
+    for cid in ("s001", "s002"):
+        cdir = data_root / cid
+        cdir.mkdir(parents=True)
+        np.save(cdir / "ct.npy", np.random.RandomState(0).normal(0, 100, (16, 16, 16)).astype(np.float32))
+        lbl = np.zeros((16, 16, 16), dtype=np.int16)
+        lbl[4:12, 4:12, 4:12] = 1
+        np.save(cdir / "label.npy", lbl)
+
+    out_dir = tmp_path / "run"
+    summary = run_training(
+        TrainConfig(
+            data_root=str(data_root),
+            output_dir=str(out_dir),
+            task="thorax7",
+            config_path=str(TASKS_YAML),
+            budget_seconds=60.0,
+            max_steps=1,
+            batch_size=1,
+            patch_size=(16, 16, 16),
+            val_holdout=0,
+            use_amp=False,
+            use_augment=False,
+            log_interval=1,
+            device="cpu",
+        )
+    )
+    assert summary["steps"] == 1
+    assert (out_dir / "final.pt").is_file()
+    assert (out_dir / "train_summary.json").is_file()
 
 
 def test_tost_equivalence_helper() -> None:

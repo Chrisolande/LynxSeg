@@ -1,234 +1,134 @@
 #!/usr/bin/env python3
+"""Remote Kaggle Jupyter kernel runner backed by httpx, websocket-client, and Typer."""
+
+from __future__ import annotations
+
+import base64
 import json
 import os
 import re
-import ssl
 import sys
 import time
 import urllib.parse
-import urllib.request
 import uuid
+from pathlib import Path
+from typing import Annotated
 
-try:
-    import websocket
-except ImportError:
-    websocket = None
+import httpx
+import typer
+import websocket
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-URL_TXT = os.path.join(REPO_ROOT, "url.txt")
-PROXY_FILE = os.path.expanduser("~/.config/kaggle_proxy_url") if os.path.exists(os.path.expanduser("~/.config/kaggle_proxy_url")) else os.path.join(os.path.dirname(__file__), ".kaggle_proxy_url")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+URL_TXT = REPO_ROOT / "url.txt"
+HOME_PROXY = Path.home() / ".config" / "kaggle_proxy_url"
+PROXY_FILE = HOME_PROXY if HOME_PROXY.exists() else Path(__file__).resolve().parent / ".kaggle_proxy_url"
+KAGGLE_ORIGIN = "https://kkb-production.jupyter-proxy.kaggle.net"
 
-def load_proxy_url():
-    if os.environ.get("KAGGLE_PROXY_URL"):
-        return os.environ["KAGGLE_PROXY_URL"].replace(":443/", "/")
-    if os.path.exists(URL_TXT):
-        with open(URL_TXT, "r") as f:
-            u = f.read().strip()
-            if u:
-                return u.replace(":443/", "/")
-    if os.path.exists(PROXY_FILE):
-        with open(PROXY_FILE, "r") as f:
-            u = f.read().strip()
-            if u:
-                return u.replace(":443/", "/")
-    return "https://kkb-production.jupyter-proxy.kaggle.net/proxy"
+app = typer.Typer(help="Execute code and sync files with a remote Kaggle Jupyter proxy.")
+
+
+def load_proxy_url() -> str:
+    if env_url := os.environ.get("KAGGLE_PROXY_URL"):
+        return env_url.replace(":443/", "/")
+    for path in (URL_TXT, PROXY_FILE):
+        if path.is_file() and (text := path.read_text(encoding="utf-8").strip()):
+            return text.replace(":443/", "/")
+    return f"{KAGGLE_ORIGIN}/proxy"
+
 
 PROXY_URL = load_proxy_url()
 
-def check_and_update_proxy(resp_headers):
+
+def check_and_update_proxy(headers: httpx.Headers) -> None:
     global PROXY_URL
-    cookie = resp_headers.get("set-cookie", "")
-    report = resp_headers.get("report-uri", "")
-    m = re.search(r"(/k/\d+/[A-Za-z0-9_\-\.]+/proxy)", cookie + " " + report)
-    if m:
-        new_url = "https://kkb-production.jupyter-proxy.kaggle.net" + m.group(1)
+    combined = f"{headers.get('set-cookie', '')} {headers.get('report-uri', '')}"
+    if match := re.search(r"(/k/\d+/[A-Za-z0-9_\-\.]+/proxy)", combined):
+        new_url = f"{KAGGLE_ORIGIN}{match.group(1)}"
         if new_url != PROXY_URL:
             print(f"[PROXY AUTO-HEAL] Updating PROXY_URL -> {new_url}")
             PROXY_URL = new_url
             try:
-                with open(URL_TXT, "w") as f:
-                    f.write(new_url + "\n")
-            except Exception:
+                URL_TXT.write_text(new_url + "\n", encoding="utf-8")
+            except OSError:
                 pass
 
-import base64
-import socket
-import struct
+
+def make_client(timeout: float = 30.0) -> httpx.Client:
+    return httpx.Client(timeout=timeout, event_hooks={"response": [lambda r: check_and_update_proxy(r.headers)]})
 
 
-class SimpleWebSocket:
-    def __init__(self, host, path, timeout=15, port=443):
-        if ":" in host:
-            host_parts = host.split(":")
-            host = host_parts[0]
-            port = int(host_parts[1])
-        context = ssl.create_default_context()
-        sock = socket.create_connection((host, port), timeout=timeout)
-        self.sock = context.wrap_socket(sock, server_hostname=host)
-        self.sock.settimeout(timeout)
-        key = base64.b64encode(os.urandom(16)).decode()
-        handshake = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n"
-            f"Origin: https://kkb-production.jupyter-proxy.kaggle.net\r\n\r\n"
-        )
-        self.sock.sendall(handshake.encode())
-        resp = self.sock.recv(4096).decode("latin1", errors="replace")
-        if "101" not in resp.splitlines()[0]:
-            raise RuntimeError(f"WebSocket handshake failed: {resp[:200]}")
-
-    def send(self, text):
-        data = text.encode("utf-8")
-        length = len(data)
-        mask_key = os.urandom(4)
-        masked_data = bytes(b ^ mask_key[i % 4] for i, b in enumerate(data))
-        if length < 126:
-            header = struct.pack("!BB", 0x81, 0x80 | length)
-        elif length < 65536:
-            header = struct.pack("!BBH", 0x81, 0x80 | 126, length)
-        else:
-            header = struct.pack("!BBQ", 0x81, 0x80 | 127, length)
-        self.sock.sendall(header + mask_key + masked_data)
-
-    def recv(self):
-        try:
-            head = self.sock.recv(2)
-            if not head or len(head) < 2:
-                return None
-            b1, b2 = struct.unpack("!BB", head)
-            opcode = b1 & 0x0F
-            has_mask = bool(b2 & 0x80)
-            length = b2 & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", self.sock.recv(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", self.sock.recv(8))[0]
-            mask_key = self.sock.recv(4) if has_mask else None
-            data = b""
-            while len(data) < length:
-                chunk = self.sock.recv(min(length - len(data), 65536))
-                if not chunk:
-                    break
-                data += chunk
-            if has_mask:
-                data = bytes(b ^ mask_key[i % 4] for i, b in enumerate(data))
-            if opcode == 0x1:
-                return data.decode("utf-8", errors="replace")
-            elif opcode == 0x9:  # ping
-                self.sock.sendall(struct.pack("!BB", 0x8A, 0x00))
-                return self.recv()
-            elif opcode == 0x8:  # close
-                return None
-            return ""
-        except TimeoutError:
-            return ""
-
-    def settimeout(self, timeout):
-        self.sock.settimeout(timeout)
-
-    def ping(self):
-        self.sock.sendall(struct.pack("!BB", 0x89, 0x80) + os.urandom(4))
-
-    def close(self):
-        try:
-            self.sock.close()
-        except Exception:
-            pass
-
-def get_kernel_id():
-    global PROXY_URL
-    explicit_id = os.environ.get("KAGGLE_KERNEL_ID")
-    if explicit_id:
+def get_kernel_id() -> str:
+    if explicit_id := os.environ.get("KAGGLE_KERNEL_ID"):
         return explicit_id
-    for _ in range(2):
-        try:
-            # Check sessions first to find the notebook kernel
-            req_s = urllib.request.Request(f"{PROXY_URL}/api/sessions")
-            with urllib.request.urlopen(req_s, timeout=15) as resp:
-                check_and_update_proxy(resp.headers)
-                sessions = json.loads(resp.read().decode())
+    with make_client(timeout=15.0) as client:
+        for _ in range(2):
+            resp_s = client.get(f"{PROXY_URL}/api/sessions")
+            if resp_s.is_success:
+                sessions = resp_s.json()
                 for s in sessions:
                     if "krist" in s.get("path", "").lower() and s.get("kernel", {}).get("id"):
-                        return s["kernel"]["id"]
+                        return str(s["kernel"]["id"])
                 if sessions and sessions[0].get("kernel", {}).get("id"):
-                    return sessions[0]["kernel"]["id"]
-            
-            req = urllib.request.Request(f"{PROXY_URL}/api/kernels")
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                check_and_update_proxy(resp.headers)
-                kernels = json.loads(resp.read().decode())
+                    return str(sessions[0]["kernel"]["id"])
+            resp_k = client.get(f"{PROXY_URL}/api/kernels")
+            if resp_k.is_success:
+                kernels = resp_k.json()
                 if not kernels:
                     raise RuntimeError("No running kernels found on Kaggle session.")
-                idles = [k for k in kernels if k.get("execution_state") == "idle"]
-                if idles:
-                    return idles[0]["id"]
-                connected = [k for k in kernels if k.get("connections", 0) > 0]
-                if connected:
-                    return connected[0]["id"]
-                return kernels[0]["id"]
-        except urllib.error.HTTPError as e:
-            check_and_update_proxy(e.headers)
+                chosen = (
+                    next((k for k in kernels if k.get("execution_state") == "idle"), None)
+                    or next((k for k in kernels if k.get("connections", 0) > 0), None)
+                    or kernels[0]
+                )
+                return str(chosen["id"])
     raise RuntimeError("Failed to obtain kernel_id after proxy refresh")
 
-def execute_code(code: str, timeout: float = 1800.0, print_stream: bool = True, max_retries: int = 3):
-    kernel_id = get_kernel_id()
-    url = PROXY_URL.replace("https://", "").replace("http://", "")
-    host = url.split("/")[0]
-    path = "/" + "/".join(url.split("/")[1:]) + f"/api/kernels/{kernel_id}/channels"
 
+def execute_code(code: str, timeout: float = 1800.0, print_stream: bool = True, max_retries: int = 3) -> str:
+    kernel_id = get_kernel_id()
+    ws_url = re.sub(r"^https?://", "wss://", PROXY_URL) + f"/api/kernels/{kernel_id}/channels"
+    ws: websocket.WebSocket | None = None
     for attempt in range(1, max_retries + 1):
         try:
-            ws = SimpleWebSocket(host, path, timeout=15)
+            ws = websocket.create_connection(ws_url, timeout=15.0, origin=KAGGLE_ORIGIN)
             break
         except Exception:
             if attempt == max_retries:
                 raise
             time.sleep(1.5 * attempt)
-    
+    assert ws is not None
+
     msg_id = str(uuid.uuid4())
-    session_id = str(uuid.uuid4())
-    req = {
-        "header": {
-            "msg_id": msg_id,
-            "username": "antigravity",
-            "session": session_id,
-            "msg_type": "execute_request",
-            "version": "5.3",
-        },
-        "parent_header": {},
-        "metadata": {},
-        "content": {
-            "code": code,
-            "silent": False,
-            "store_history": True,
-            "user_expressions": {},
-            "allow_stdin": False,
-            "stop_on_error": True,
-        },
-        "channel": "shell",
-    }
-    ws.send(json.dumps(req))
-    
-    output_chunks = []
+    ws.send(
+        json.dumps(
+            {
+                "header": {"msg_id": msg_id, "username": "antigravity", "session": str(uuid.uuid4()), "msg_type": "execute_request", "version": "5.3"},
+                "parent_header": {},
+                "metadata": {},
+                "content": {"code": code, "silent": False, "store_history": True, "user_expressions": {}, "allow_stdin": False, "stop_on_error": True},
+                "channel": "shell",
+            }
+        )
+    )
+
+    output_chunks: list[str] = []
     start_time = time.time()
     ws.settimeout(5.0)
-    
-    while time.time() - start_time < timeout:
-        try:
-            raw = ws.recv()
+    try:
+        while time.time() - start_time < timeout:
+            try:
+                raw = ws.recv()
+            except websocket.WebSocketTimeoutException:
+                continue
+            except Exception as exc:
+                output_chunks.append(f"\n[WebSocket Error: {exc}]\n")
+                break
             if not raw:
                 continue
             msg = json.loads(raw)
-            msg_type = msg.get("header", {}).get("msg_type")
-            parent_id = msg.get("parent_header", {}).get("msg_id")
-            
-            if parent_id != msg_id:
+            if msg.get("parent_header", {}).get("msg_id") != msg_id:
                 continue
-                
+            msg_type = msg.get("header", {}).get("msg_type")
             if msg_type == "stream":
                 text = msg["content"]["text"]
                 output_chunks.append(text)
@@ -242,144 +142,105 @@ def execute_code(code: str, timeout: float = 1800.0, print_stream: bool = True, 
                     sys.stderr.write(err_text)
                     sys.stderr.flush()
             elif msg_type == "execute_result":
-                res_text = str(msg["content"]["data"].get("text/plain", "")) + "\n"
+                res_text = f"{msg['content']['data'].get('text/plain', '')}\n"
                 output_chunks.append(res_text)
                 if print_stream:
                     sys.stdout.write(res_text)
                     sys.stdout.flush()
             elif msg_type == "status" and msg["content"].get("execution_state") == "idle":
                 break
-        except TimeoutError:
-            continue
-
-        except Exception as e:
-            output_chunks.append(f"\n[WebSocket Error: {e}]\n")
-            break
-            
-    try:
+    finally:
         ws.close()
-    except Exception:
-        pass
     return "".join(output_chunks)
 
-def push_file(local_path: str, remote_rel_path: str = None):
-    if remote_rel_path is None:
-        remote_rel_path = os.path.basename(local_path)
-    if local_path.endswith(".ipynb"):
-        with open(local_path, "r", encoding="utf-8") as f:
-            nb_content = json.load(f)
-        payload = {"type": "notebook", "format": "json", "content": nb_content}
+
+def push_file(local_path: str, remote_rel_path: str | None = None) -> None:
+    src = Path(local_path)
+    remote = remote_rel_path or src.name
+    if src.suffix == ".ipynb":
+        payload = {"type": "notebook", "format": "json", "content": json.loads(src.read_text(encoding="utf-8"))}
     else:
         try:
-            with open(local_path, "r", encoding="utf-8") as f:
-                content = f.read()
-            payload = {"content": content, "format": "text", "type": "file"}
+            payload = {"type": "file", "format": "text", "content": src.read_text(encoding="utf-8")}
         except UnicodeDecodeError:
-            with open(local_path, "rb") as f:
-                content = base64.b64encode(f.read()).decode("ascii")
-            payload = {"content": content, "format": "base64", "type": "file"}
-    encoded = urllib.parse.quote(remote_rel_path)
-    url = f"{PROXY_URL}/api/contents/{encoded}"
-    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="PUT")
-    req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        if resp.status in (200, 201):
-            print(f"[PUSH SUCCESS] {local_path} -> {remote_rel_path}")
-        else:
-            print(f"[PUSH STATUS {resp.status}] {remote_rel_path}")
+            payload = {"type": "file", "format": "base64", "content": base64.b64encode(src.read_bytes()).decode("ascii")}
+    with make_client() as client:
+        resp = client.put(f"{PROXY_URL}/api/contents/{urllib.parse.quote(remote)}", json=payload)
+    tag = "[PUSH SUCCESS]" if resp.status_code in (200, 201) else f"[PUSH STATUS {resp.status_code}]"
+    print(f"{tag} {local_path} -> {remote}")
 
-def pull_file(remote_rel_path: str, local_path: str = None):
-    if local_path is None:
-        local_path = os.path.basename(remote_rel_path)
-    encoded = urllib.parse.quote(remote_rel_path)
-    url = f"{PROXY_URL}/api/contents/{encoded}?content=1"
-    req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        if resp.status == 200:
-            res = json.loads(resp.read().decode())
-            content = res.get("content", "")
-            fmt = res.get("format", "")
-            if fmt == "base64" and isinstance(content, str):
-                with open(local_path, "wb") as f:
-                    f.write(base64.b64decode(content))
-            else:
-                with open(local_path, "w", encoding="utf-8") as f:
-                    if isinstance(content, dict):
-                        json.dump(content, f, indent=1)
-                    else:
-                        f.write(content)
-            print(f"[PULL SUCCESS] {remote_rel_path} -> {local_path}")
-        else:
-            print(f"[PULL STATUS {resp.status}] {remote_rel_path}")
 
-def push_via_exec(local_path: str, remote_path: str = None):
-    if remote_path is None:
-        remote_path = os.path.basename(local_path)
-    with open(local_path, "rb") as f:
-        b64 = base64.b64encode(f.read()).decode("ascii")
-    chunk_size = 2_000_000
-    if len(b64) <= chunk_size:
-        code = f"""import base64
-with open('{remote_path}', 'wb') as f:
-    f.write(base64.b64decode('{b64}'))
-print(f'[PUSH SUCCESS] {remote_path} written via websocket ({len(b64)} b64 chars)')
-"""
-        execute_code(code)
+def pull_file(remote_rel_path: str, local_path: str | None = None) -> None:
+    dst = Path(local_path or Path(remote_rel_path).name)
+    with make_client() as client:
+        resp = client.get(f"{PROXY_URL}/api/contents/{urllib.parse.quote(remote_rel_path)}", params={"content": 1})
+    if resp.status_code != 200:
+        print(f"[PULL STATUS {resp.status_code}] {remote_rel_path}")
+        return
+    res = resp.json()
+    content, fmt = res.get("content", ""), res.get("format", "")
+    if fmt == "base64" and isinstance(content, str):
+        dst.write_bytes(base64.b64decode(content))
     else:
-        execute_code(f"with open('{remote_path}', 'wb') as f: pass")
-        for i in range(0, len(b64), chunk_size):
-            chunk = b64[i : i + chunk_size]
-            code = f"""import base64
-with open('{remote_path}', 'ab') as f:
-    f.write(base64.b64decode('{chunk}'))
-"""
-            execute_code(code)
-        print(f"[PUSH SUCCESS] {remote_path} written in chunks ({len(b64)} b64 chars)")
+        dst.write_text(json.dumps(content, indent=1) if isinstance(content, dict) else str(content), encoding="utf-8")
+    print(f"[PULL SUCCESS] {remote_rel_path} -> {dst}")
 
-def keepalive(interval_sec: int = 600):
-    print(
-        f"[KEEPALIVE] Starting ping loop every {interval_sec}s "
-        f"(~{interval_sec // 60}m)...",
-        flush=True,
-    )
-    while True:
-        try:
-            req = urllib.request.Request(f"{PROXY_URL}/api/sessions")
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                check_and_update_proxy(resp.headers)
-                data = json.loads(resp.read().decode())
-                n_sessions = len(data) if isinstance(data, list) else 0
-                now_str = time.strftime("%Y-%m-%d %H:%M:%S")
-                print(
-                    f"[{now_str}] Ping OK ({resp.status}) - "
-                    f"Active sessions: {n_sessions}",
-                    flush=True,
-                )
-        except Exception as e:
+
+def push_via_exec(local_path: str, remote_path: str | None = None) -> None:
+    src = Path(local_path)
+    remote = remote_path or src.name
+    b64 = base64.b64encode(src.read_bytes()).decode("ascii")
+    chunk_size = 2_000_000
+    execute_code(f"open({remote!r}, 'wb').close()")
+    for idx in range(0, len(b64), chunk_size):
+        chunk = b64[idx : idx + chunk_size]
+        execute_code(f"import base64\nwith open({remote!r}, 'ab') as f: f.write(base64.b64decode({chunk!r}))\n")
+    print(f"[PUSH SUCCESS] {remote} written via websocket ({len(b64)} b64 chars)")
+
+
+@app.command("connect")
+def cmd_connect(url: Annotated[str, typer.Argument(help="Kaggle Jupyter proxy URL.")]) -> None:
+    cleaned = url.replace(":443/", "/")
+    PROXY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PROXY_FILE.write_text(cleaned + "\n", encoding="utf-8")
+    print(f"[CONNECTED] Saved Kaggle proxy URL to {PROXY_FILE}\nURL: {cleaned}")
+
+
+@app.command("ping")
+@app.command("keepalive")
+def cmd_keepalive(interval_sec: Annotated[int, typer.Argument()] = 600) -> None:
+    print(f"[KEEPALIVE] Starting ping loop every {interval_sec}s (~{interval_sec // 60}m)...", flush=True)
+    with make_client(timeout=15.0) as client:
+        while True:
             now_str = time.strftime("%Y-%m-%d %H:%M:%S")
-            print(f"[{now_str}] Ping warning: {e}", flush=True)
-        time.sleep(interval_sec)
+            try:
+                resp = client.get(f"{PROXY_URL}/api/sessions")
+                data = resp.json()
+                print(f"[{now_str}] Ping OK ({resp.status_code}) - Active sessions: {len(data) if isinstance(data, list) else 0}", flush=True)
+            except Exception as exc:
+                print(f"[{now_str}] Ping warning: {exc}", flush=True)
+            time.sleep(interval_sec)
+
+
+@app.command("exec")
+def cmd_exec(code: Annotated[list[str], typer.Argument(help="Python code to run on remote kernel.")]) -> None:
+    execute_code(" ".join(code))
+
+
+@app.command("push")
+def cmd_push(local: str, remote: Annotated[str | None, typer.Argument()] = None) -> None:
+    push_via_exec(local, remote)
+
+
+@app.command("pull")
+def cmd_pull(remote: str, local: Annotated[str | None, typer.Argument()] = None) -> None:
+    pull_file(remote, local)
+
+
+@app.command("status")
+def cmd_status() -> None:
+    execute_code("import sys, os\nprint('Python:', sys.version.split()[0])\nprint('Working Dir:', os.listdir('.'))")
+
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        cmd = sys.argv[1]
-        if cmd == "connect":
-            url = sys.argv[2].replace(":443/", "/")
-            with open(PROXY_FILE, "w") as f:
-                f.write(url + "\n")
-            print(f"[CONNECTED] Saved Kaggle proxy URL to {PROXY_FILE}")
-            print(f"URL: {url}")
-        elif cmd in ("ping", "keepalive"):
-            interval = int(sys.argv[2]) if len(sys.argv) > 2 else 600
-            keepalive(interval)
-        elif cmd == "exec":
-            code = " ".join(sys.argv[2:])
-            execute_code(code)
-        elif cmd == "push":
-            push_via_exec(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
-        elif cmd == "pull":
-            pull_file(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
-        elif cmd == "status":
-            execute_code("import sys, os\nprint('Python:', sys.version.split()[0])\nprint('Working Dir:', os.listdir('.'))")
-    else:
-        print("Usage: kaggle_runner.py [connect <url> | ping [sec] | exec <code> | push <local> [remote] | pull <remote> [local] | status]")
+    app()
