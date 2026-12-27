@@ -209,52 +209,48 @@ def sliding_window_inference(
     use_amp: bool = True,
     sigma_scale: float = 8.0,
 ) -> torch.Tensor:
-    """Run Gaussian-weighted 3D sliding-window inference on a single `(Z, Y, X)` tensor.
+    """Run Gaussian-weighted 3D sliding-window inference via MONAI on `(Z, Y, X)`."""
+    from monai.inferers import sliding_window_inference as monai_sw_inference
 
-    Returns logits tensor of shape `(C, Z, Y, X)` on the same device as ``volume_zyx``.
-    Uses FP16 accumulation on CUDA when ``use_amp=True`` to match the FennecSeg recipe.
-    """
+    del num_classes
     device = volume_zyx.device
     amp_enabled = bool(use_amp and device.type == "cuda")
-    accum_dtype = torch.float16 if amp_enabled else torch.float32
-
     pad_val = float(volume_zyx.min().item()) if volume_zyx.numel() > 0 else 0.0
-    padded, pads = pad_to_min_size(volume_zyx, window_size, pad_value=pad_val)
-    d_pad, h_pad, w_pad = (int(s) for s in padded.shape)
-    wd, wh, ww = (int(v) for v in window_size)
+    overlap = max(0.0, min(0.99, 1.0 - float(step_size)))
+    monai_sigma = 1.0 / float(sigma_scale) if sigma_scale > 0 else 0.125
 
-    z_starts = compute_tile_starts(d_pad, wd, step_size)
-    y_starts = compute_tile_starts(h_pad, wh, step_size)
-    x_starts = compute_tile_starts(w_pad, ww, step_size)
-
-    weight_map = build_gaussian_weight_map(
-        window_size=(wd, wh, ww),
-        device=device,
-        dtype=accum_dtype,
-        sigma_scale=sigma_scale,
-    )
-
-    logit_sum = torch.zeros((num_classes, d_pad, h_pad, w_pad), device=device, dtype=accum_dtype)
-    weight_sum = torch.zeros((1, d_pad, h_pad, w_pad), device=device, dtype=accum_dtype)
-
+    inp = volume_zyx.unsqueeze(0).unsqueeze(0)
     with torch.inference_mode():
-        for z0 in z_starts:
-            for y0 in y_starts:
-                for x0 in x_starts:
-                    patch = padded[z0 : z0 + wd, y0 : y0 + wh, x0 : x0 + ww]
-                    patch_batch = patch.unsqueeze(0).unsqueeze(0)
-                    if amp_enabled:
-                        with torch.amp.autocast("cuda", dtype=torch.float16):
-                            pred = model(patch_batch)
-                    else:
-                        pred = model(patch_batch)
-                    pred_c = pred.squeeze(0).to(dtype=accum_dtype)
-                    logit_sum[:, z0 : z0 + wd, y0 : y0 + wh, x0 : x0 + ww] += pred_c * weight_map
-                    weight_sum[:, z0 : z0 + wd, y0 : y0 + wh, x0 : x0 + ww] += weight_map
-
-    denom = weight_sum.clamp_min(1e-6)
-    logits = logit_sum / denom
-    return unpad_volume(logits, pads)
+        if amp_enabled:
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                out = monai_sw_inference(
+                    inputs=inp,
+                    roi_size=window_size,
+                    sw_batch_size=1,
+                    predictor=model,
+                    overlap=overlap,
+                    mode="gaussian",
+                    sigma_scale=monai_sigma,
+                    padding_mode="constant",
+                    cval=pad_val,
+                    sw_device=device,
+                    device=device,
+                )
+        else:
+            out = monai_sw_inference(
+                inputs=inp,
+                roi_size=window_size,
+                sw_batch_size=1,
+                predictor=model,
+                overlap=overlap,
+                mode="gaussian",
+                sigma_scale=monai_sigma,
+                padding_mode="constant",
+                cval=pad_val,
+                sw_device=device,
+                device=device,
+            )
+    return out.squeeze(0)
 
 
 def compute_adaptive_slab_thickness(
