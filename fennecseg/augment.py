@@ -250,63 +250,11 @@ def apply_intensity_augmentations(
 
 
 class GPUAugmentation3D(nn.Module):
-    """Callable 3D CT augmentation pipeline powered by MONAI (no flipping)."""
+    """Callable GPU-resident 3D CT augmentation pipeline (no flipping)."""
 
     def __init__(self, config: AugmentConfig | None = None) -> None:
         super().__init__()
         self.config = config if config is not None else AugmentConfig()
-        from monai.transforms import (
-            Compose,
-            RandAffined,
-            RandGaussianNoised,
-            RandScaleIntensityd,
-            RandShiftIntensityd,
-        )
-
-        rot_rad = (
-            math.radians(abs(self.config.rotation_deg[0])),
-            math.radians(abs(self.config.rotation_deg[1])),
-        )
-        rot_sym = max(rot_rad)
-        scale_delta = (
-            self.config.scale_range[0] - 1.0,
-            self.config.scale_range[1] - 1.0,
-        )
-        mult_factors = (
-            self.config.mult_scale_range[0] - 1.0,
-            self.config.mult_scale_range[1] - 1.0,
-        )
-        noise_std = math.sqrt(max(0.0, self.config.noise_variance_range[1]))
-
-        self.pair_transforms = Compose(
-            [
-                RandAffined(
-                    keys=("image", "label"),
-                    prob=self.config.spatial_prob,
-                    rotate_range=(rot_sym, rot_sym, rot_sym),
-                    scale_range=(scale_delta, scale_delta, scale_delta),
-                    mode=("bilinear", "nearest"),
-                    padding_mode="border",
-                    allow_missing_keys=True,
-                ),
-                RandScaleIntensityd(
-                    keys=("image",),
-                    factors=mult_factors,
-                    prob=self.config.mult_scale_prob,
-                ),
-                RandShiftIntensityd(
-                    keys=("image",),
-                    offsets=self.config.shift_range,
-                    prob=self.config.shift_prob,
-                ),
-                RandGaussianNoised(
-                    keys=("image",),
-                    prob=self.config.noise_prob,
-                    mean=0.0,
-                    std=noise_std,
-                ),
-            ]
-        )
 
     @torch.no_grad()
     def forward(
@@ -315,22 +263,24 @@ class GPUAugmentation3D(nn.Module):
         targets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Augment a batch of 3D CT patches and optional segmentation targets."""
-        out_images = []
-        out_targets = [] if targets is not None else None
-        for idx in range(images.shape[0]):
-            sample: dict[str, torch.Tensor] = {"image": images[idx]}
-            if targets is not None:
-                lbl = targets[idx]
-                sample["label"] = lbl.unsqueeze(0) if lbl.ndim == 3 else lbl
-            transformed = self.pair_transforms(sample)
-            out_images.append(torch.as_tensor(transformed["image"], device=images.device, dtype=images.dtype))
-            if out_targets is not None:
-                lbl_out = torch.as_tensor(transformed["label"], device=targets.device, dtype=targets.dtype)
-                out_targets.append(lbl_out.squeeze(0) if targets[idx].ndim == 3 else lbl_out)
-
-        stacked_images = torch.stack(out_images, dim=0)
-        stacked_targets = torch.stack(out_targets, dim=0) if out_targets is not None else None
-        return stacked_images, stacked_targets
+        aug_images, aug_targets = apply_random_affine_3d(
+            images=images,
+            targets=targets,
+            rotation_deg=self.config.rotation_deg,
+            scale_range=self.config.scale_range,
+            prob=self.config.spatial_prob,
+            ignore_index=self.config.ignore_index,
+        )
+        aug_images = apply_intensity_augmentations(
+            images=aug_images,
+            mult_scale_prob=self.config.mult_scale_prob,
+            mult_scale_range=self.config.mult_scale_range,
+            shift_prob=self.config.shift_prob,
+            shift_range=self.config.shift_range,
+            noise_prob=self.config.noise_prob,
+            noise_variance_range=self.config.noise_variance_range,
+        )
+        return aug_images, aug_targets
 
 
 __all__ = [

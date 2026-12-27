@@ -95,7 +95,7 @@ def compute_binary_nsd(
     tolerance_mm: float,
     precomputed_distances: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> float | None:
-    """Compute Normalised Surface Dice (NSD) at ``tolerance_mm`` via MONAI.
+    """Compute Normalised Surface Dice (NSD) at ``tolerance_mm``.
 
     Returns ``None`` if both masks are empty.
     """
@@ -106,29 +106,18 @@ def compute_binary_nsd(
     if not pred_any or not gt_any:
         return 0.0
 
-    if precomputed_distances is not None:
+    if precomputed_distances is None:
+        dists_pred_to_gt, dists_gt_to_pred = compute_surface_distances(pred_mask, gt_mask, spacing_zyx)
+    else:
         dists_pred_to_gt, dists_gt_to_pred = precomputed_distances
-        total_surface = dists_pred_to_gt.size + dists_gt_to_pred.size
-        if total_surface == 0:
-            return None
-        within_pred = int(np.count_nonzero(dists_pred_to_gt <= tolerance_mm))
-        within_gt = int(np.count_nonzero(dists_gt_to_pred <= tolerance_mm))
-        return float((within_pred + within_gt) / total_surface)
 
-    import torch
-    from monai.metrics import compute_surface_dice
+    total_surface = dists_pred_to_gt.size + dists_gt_to_pred.size
+    if total_surface == 0:
+        return None
 
-    y_pred = torch.from_numpy(np.asarray(pred_mask, dtype=bool))[None, None]
-    y = torch.from_numpy(np.asarray(gt_mask, dtype=bool))[None, None]
-    score = compute_surface_dice(
-        y_pred=y_pred,
-        y=y,
-        class_thresholds=[float(tolerance_mm)],
-        include_background=True,
-        distance_metric="euclidean",
-        spacing=tuple(float(s) for s in spacing_zyx),
-    )
-    return float(score.item())
+    hits_pred = int(np.count_nonzero(dists_pred_to_gt <= tolerance_mm))
+    hits_gt = int(np.count_nonzero(dists_gt_to_pred <= tolerance_mm))
+    return float((hits_pred + hits_gt) / total_surface)
 
 
 def format_tolerance_key(tolerance_mm: float) -> str:
