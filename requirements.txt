@@ -1,0 +1,15 @@
+# Core runtime dependencies
+torch>=2.0
+numpy>=1.22
+safetensors>=0.4
+nibabel>=5.0
+SimpleITK>=2.2
+huggingface-hub>=0.20
+scipy>=1.9
+connected-components-3d>=3.12
+
+# Training and configuration
+PyYAML>=6.0
+
+# Testing
+pytest>=7.0

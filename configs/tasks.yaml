@@ -1,0 +1,265 @@
+# FennecSeg task definitions for TotalSegmentator v3.0.0 CT segmentation.
+# Defines label maps, TotalSegmentator ID mappings, sampling weights,
+# inference/post-processing defaults, and published target benchmarks.
+
+defaults:
+  spacing: 1.5
+  patch_size: [128, 128, 128]
+  window_size: [160, 160, 160]
+  step_size: 0.8
+  resample_tol: 0.01
+  body_hu_threshold: -500.0
+  body_margin: 8
+  batch_size: 2
+  initial_lr: 0.01
+  momentum: 0.99
+  nesterov: true
+  weight_decay: 0.00003
+  poly_power: 0.9
+
+tasks:
+  abdomen14:
+    version: "0.3.0"
+    description: "14 major abdominal organs and vessels from TotalSegmentator v3.0.0"
+    num_classes: 15
+    spacing: 1.5
+    window_size: [160, 160, 160]
+    step_size: 0.8
+    min_volume_mm3: 337.5
+    clip_bounds: [-1000.0, 1000.0]
+    mean: 0.0
+    std: 1.0
+    # Weak organs receive 2x foreground sampling weight in run 2/3 curriculum.
+    weak_organs:
+      - gallbladder
+      - pancreas
+      - adrenal_gland_right
+      - adrenal_gland_left
+      - esophagus
+      - duodenum
+      - portal_vein_and_splenic_vein
+    sampling_weights:
+      1: 1.0   # spleen
+      2: 1.0   # kidney_right
+      3: 1.0   # kidney_left
+      4: 2.0   # gallbladder
+      5: 1.0   # liver
+      6: 1.0   # stomach
+      7: 2.0   # pancreas
+      8: 2.0   # adrenal_gland_right
+      9: 2.0   # adrenal_gland_left
+      10: 2.0  # esophagus
+      11: 2.0  # duodenum
+      12: 1.0  # aorta
+      13: 1.0  # inferior_vena_cava
+      14: 2.0  # portal_vein_and_splenic_vein
+    label_map:
+      0: background
+      1: spleen
+      2: kidney_right
+      3: kidney_left
+      4: gallbladder
+      5: liver
+      6: stomach
+      7: pancreas
+      8: adrenal_gland_right
+      9: adrenal_gland_left
+      10: esophagus
+      11: duodenum
+      12: aorta
+      13: inferior_vena_cava
+      14: portal_vein_and_splenic_vein
+    ts_label_map:
+      1: 1     # spleen
+      2: 2     # kidney_right
+      3: 3     # kidney_left
+      4: 4     # gallbladder
+      5: 5     # liver
+      6: 6     # stomach
+      7: 7     # pancreas
+      8: 8     # adrenal_gland_right
+      9: 9     # adrenal_gland_left
+      10: 15   # esophagus
+      11: 19   # duodenum
+      12: 52   # aorta
+      13: 63   # inferior_vena_cava
+      14: 64   # portal_vein_and_splenic_vein
+    training_curriculum:
+      - name: run1
+        warm_start: null
+        budget_hours: 4.5
+        loss: dice_ce
+        present_only: false
+        use_weak_organ_weights: false
+      - name: run2
+        warm_start: run1
+        budget_hours: 11.9
+        loss: dice_ce
+        present_only: false
+        use_weak_organ_weights: true
+      - name: run3
+        warm_start: run2
+        budget_hours: 20.4
+        loss: present_class_dice_ce
+        present_only: true
+        use_weak_organ_weights: true
+    benchmarks:
+      dice: 0.884
+      nsd_2mm: 0.900
+      nsd_3mm: 0.936
+      time_sec_per_scan: 1.16
+      peak_vram_gb: 4.2
+      per_structure_dice:
+        spleen: 0.960
+        liver: 0.954
+        aorta: 0.940
+        stomach: 0.919
+        inferior_vena_cava: 0.909
+        esophagus: 0.907
+        kidney_left: 0.901
+        kidney_right: 0.894
+        pancreas: 0.854
+        adrenal_gland_left: 0.837
+        gallbladder: 0.836
+        portal_vein_and_splenic_vein: 0.826
+        duodenum: 0.823
+        adrenal_gland_right: 0.822
+
+  spine26:
+    version: "0.1.0"
+    description: "26 spine structures (C1-L5, sacrum, L6) from TotalSegmentator v3.0.0"
+    num_classes: 27
+    spacing: 1.5
+    window_size: [160, 160, 160]
+    step_size: 0.8
+    min_volume_mm3: 0.0
+    clip_bounds: [-1000.0, 1000.0]
+    mean: 0.0
+    std: 1.0
+    # L6 appears in only 1 official test scan; excluded from the 25-structure mean.
+    eval_exclude:
+      - vertebrae_L6
+    weak_organs: []
+    sampling_weights: {}
+    label_map:
+      0: background
+      1: sacrum
+      2: vertebrae_L5
+      3: vertebrae_L4
+      4: vertebrae_L3
+      5: vertebrae_L2
+      6: vertebrae_L1
+      7: vertebrae_T12
+      8: vertebrae_T11
+      9: vertebrae_T10
+      10: vertebrae_T9
+      11: vertebrae_T8
+      12: vertebrae_T7
+      13: vertebrae_T6
+      14: vertebrae_T5
+      15: vertebrae_T4
+      16: vertebrae_T3
+      17: vertebrae_T2
+      18: vertebrae_T1
+      19: vertebrae_C7
+      20: vertebrae_C6
+      21: vertebrae_C5
+      22: vertebrae_C4
+      23: vertebrae_C3
+      24: vertebrae_C2
+      25: vertebrae_C1
+      26: vertebrae_L6
+    # Standard TotalSegmentator class map IDs (adjust vertebrae_L6 if local TS v3 map differs).
+    ts_label_map:
+      1: 25    # sacrum
+      2: 27    # vertebrae_L5
+      3: 28    # vertebrae_L4
+      4: 29    # vertebrae_L3
+      5: 30    # vertebrae_L2
+      6: 31    # vertebrae_L1
+      7: 32    # vertebrae_T12
+      8: 33    # vertebrae_T11
+      9: 34    # vertebrae_T10
+      10: 35   # vertebrae_T9
+      11: 36   # vertebrae_T8
+      12: 37   # vertebrae_T7
+      13: 38   # vertebrae_T6
+      14: 39   # vertebrae_T5
+      15: 40   # vertebrae_T4
+      16: 41   # vertebrae_T3
+      17: 42   # vertebrae_T2
+      18: 43   # vertebrae_T1
+      19: 44   # vertebrae_C7
+      20: 45   # vertebrae_C6
+      21: 46   # vertebrae_C5
+      22: 47   # vertebrae_C4
+      23: 48   # vertebrae_C3
+      24: 49   # vertebrae_C2
+      25: 50   # vertebrae_C1
+      26: 118  # vertebrae_L6
+    training_curriculum:
+      - name: run1
+        warm_start: abdomen14:run2
+        budget_hours: 15.3
+        loss: present_class_dice_ce
+        present_only: true
+        use_weak_organ_weights: false
+    benchmarks:
+      dice: 0.894
+      nsd_2mm: 0.934
+      nsd_3mm: 0.951
+      time_sec_per_scan: 1.20
+      peak_vram_gb: 6.2
+      evaluated_structures: 25
+      ablation_keep_largest_dice: 0.888
+
+  thorax7:
+    version: "0.1.0"
+    description: "7 thoracic structures (5 lung lobes, trachea, heart) from TotalSegmentator v3.0.0"
+    num_classes: 8
+    spacing: 1.5
+    window_size: [160, 160, 160]
+    step_size: 0.8
+    min_volume_mm3: 0.0
+    clip_bounds: [-1000.0, 1000.0]
+    mean: 0.0
+    std: 1.0
+    weak_organs: []
+    sampling_weights: {}
+    label_map:
+      0: background
+      1: lung_upper_lobe_left
+      2: lung_lower_lobe_left
+      3: lung_upper_lobe_right
+      4: lung_middle_lobe_right
+      5: lung_lower_lobe_right
+      6: trachea
+      7: heart
+    ts_label_map:
+      1: 10    # lung_upper_lobe_left
+      2: 11    # lung_lower_lobe_left
+      3: 12    # lung_upper_lobe_right
+      4: 13    # lung_middle_lobe_right
+      5: 14    # lung_lower_lobe_right
+      6: 16    # trachea
+      7: 51    # heart
+    training_curriculum:
+      - name: run1
+        warm_start: abdomen14:run3
+        budget_hours: 19.5
+        loss: present_class_dice_ce
+        present_only: true
+        use_weak_organ_weights: false
+    benchmarks:
+      dice: 0.917
+      nsd_2mm: 0.903
+      time_sec_per_scan: 1.10
+      peak_vram_gb: 3.2
+      per_structure_dice:
+        lung_upper_lobe_left: 0.935
+        lung_lower_lobe_left: 0.942
+        lung_upper_lobe_right: 0.825
+        lung_middle_lobe_right: 0.933
+        lung_lower_lobe_right: 0.956
+        trachea: 0.911
+        heart: 0.913

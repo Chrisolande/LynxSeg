@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fennecseg"
+version = "0.3.0"
+description = "Compact 3D CT segmentation models and GPU-resident inference."
+readme = "README.md"
+requires-python = ">=3.12"
+license = {text = "Apache-2.0"}
+keywords = ["medical-imaging", "ct", "segmentation", "3d-unet", "pytorch"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Healthcare Industry",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.0",
+    "numpy>=1.22",
+    "safetensors>=0.4",
+    "nibabel>=5.0",
+    "SimpleITK>=2.2",
+    "huggingface-hub>=0.20",
+    "scipy>=1.9",
+    "connected-components-3d>=3.12",
+]
+
+[project.optional-dependencies]
+train = [
+    "PyYAML>=6.0",
+]
+dev = [
+    "pytest>=7.0",
+    "PyYAML>=6.0",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+fennecseg = "fennecseg.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["fennecseg*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+ignore = ["E501"]
