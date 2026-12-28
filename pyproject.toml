@@ -40,6 +40,7 @@ train = [
     "PyYAML>=6.0",
     "accelerate>=0.30",
     "tyro>=0.8",
+    "wandb>=0.17",
 ]
 scripts = [
     "websocket-client>=1.7",

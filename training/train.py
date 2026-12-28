@@ -92,6 +92,10 @@ class TrainConfig:
     val_steps: int = 10
     hub_checkpoint_repo: str | None = None
     kaggle_dataset_slug: str | None = None
+    wandb_project: str | None = None
+    wandb_entity: str | None = None
+    wandb_run_name: str | None = None
+    wandb_run_id: str | None = None
     device: str = "auto"
 
     def effective_budget_seconds(self) -> float:
@@ -102,6 +106,24 @@ class TrainConfig:
         data["patch_size"] = list(self.patch_size)
         data["budget_seconds"] = self.effective_budget_seconds()
         return data
+
+
+def load_kaggle_secrets_if_available() -> None:
+    """Populate HF_TOKEN and WANDB_API_KEY from Kaggle Secrets when running on Kaggle."""
+    if os.environ.get("HF_TOKEN") and os.environ.get("WANDB_API_KEY"):
+        return
+    try:
+        from kaggle_secrets import UserSecretsClient
+    except ImportError:
+        return
+    client = UserSecretsClient()
+    for secret_name, env_var in (("HF_TOKEN", "HF_TOKEN"), ("wandb", "WANDB_API_KEY")):
+        if not os.environ.get(env_var):
+            try:
+                if val := client.get_secret(secret_name):
+                    os.environ[env_var] = val
+            except Exception:
+                pass
 
 
 def iter_infinite(loader: DataLoader) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
@@ -166,6 +188,7 @@ def save_checkpoint(
     intensity_stats: dict[str, Any],
     config: TrainConfig,
     best_val_loss: float | None = None,
+    wandb_run_id: str | None = None,
 ) -> Path:
     """Atomically save a resumable training checkpoint compatible with ``scripts/export_package.py``."""
     out_path = Path(path)
@@ -182,6 +205,7 @@ def save_checkpoint(
             "version": task_spec.version,
             "intensity_stats": intensity_stats,
             "best_val_loss": best_val_loss,
+            "wandb_run_id": wandb_run_id,
             "train_config": config.to_dict(),
             "elapsed_seconds": float(scheduler.elapsed_seconds()),
         },
@@ -329,6 +353,7 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
     if budget_seconds <= 0.0:
         raise ValueError(f"budget_seconds must be positive, got {budget_seconds}")
 
+    load_kaggle_secrets_if_available()
     force_cpu = config.device == "cpu" or not torch.cuda.is_available()
     use_cuda_amp = bool(config.use_amp and not force_cpu)
     ddp_kwargs = DistributedDataParallelKwargs(
@@ -340,6 +365,7 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
     accelerator = Accelerator(
         mixed_precision="fp16" if use_cuda_amp else "no",
         cpu=force_cpu,
+        log_with="wandb" if config.wandb_project else None,
         kwargs_handlers=[ddp_kwargs],
     )
     set_seed(config.seed, device_specific=True)
@@ -414,14 +440,39 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
 
     step = 0
     best_val_loss: float | None = None
+    active_wandb_id: str | None = config.wandb_run_id
     if config.resume:
         payload = load_checkpoint(config.resume, raw_model, optimizer, scheduler, map_location="cpu")
         step = int(payload.get("step", 0))
         best_val_loss = payload.get("best_val_loss")
+        active_wandb_id = active_wandb_id or payload.get("wandb_run_id")
         if accelerator.is_main_process:
             print(f"[resume] Resumed from {config.resume} at step {step}", flush=True)
 
     model, optimizer, train_loader = accelerator.prepare(raw_model, optimizer, train_loader)
+
+    if config.wandb_project:
+        wandb_kwargs: dict[str, Any] = {
+            "name": config.wandb_run_name or f"{task_spec.name}-{output_dir.name}",
+            "resume": "allow",
+        }
+        if config.wandb_entity:
+            wandb_kwargs["entity"] = config.wandb_entity
+        if active_wandb_id:
+            wandb_kwargs["id"] = active_wandb_id
+        accelerator.init_trackers(
+            project_name=config.wandb_project,
+            config={**config.to_dict(), "num_parameters": param_count, "world_size": accelerator.num_processes},
+            init_kwargs={"wandb": wandb_kwargs},
+        )
+        if accelerator.is_main_process:
+            try:
+                import wandb
+
+                if wandb.run is not None:
+                    active_wandb_id = wandb.run.id
+            except ImportError:
+                pass
 
     if accelerator.is_main_process:
         (output_dir / "train_config.json").write_text(
@@ -448,7 +499,7 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
     def write_ckpt(filename: str, sync: bool = False) -> Path:
         ckpt = save_checkpoint(
             output_dir / filename, accelerator.unwrap_model(model), optimizer, scheduler,
-            step, task_spec, intensity_stats, config, best_val_loss,
+            step, task_spec, intensity_stats, config, best_val_loss, active_wandb_id,
         )
         if sync:
             sync_checkpoint_remote(ckpt, output_dir, task_spec.name, step, config.hub_checkpoint_repo, config.kaggle_dataset_slug)
@@ -458,55 +509,92 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
     session_start = time.monotonic()
     session_limit_s = float(config.session_hours) * 3600.0 if config.session_hours is not None else None
     last_save_time = session_start
+    last_log_time = session_start
     save_interval_s = max(0.0, config.save_interval_minutes * 60.0)
     batch_iter = iter_infinite(train_loader)
     loss_history: list[dict[str, float]] = []
+    val_table_rows: list[list[float]] = []
     run_totals = [0.0, 0.0, 0.0]
     run_count = 0
 
     model.train()
-    while not should_stop_distributed(scheduler, accelerator, session_start, session_limit_s):
-        if config.max_steps is not None and step >= config.max_steps:
-            break
+    try:
+        while not should_stop_distributed(scheduler, accelerator, session_start, session_limit_s):
+            if config.max_steps is not None and step >= config.max_steps:
+                break
 
-        current_lrs = scheduler.step()
-        images, targets = next(batch_iter)
-        metrics = train_one_step(
-            model, images, targets, criterion, optimizer, accelerator, augmenter, config.grad_clip_norm, use_cl3d
-        )
-        step += 1
-        run_totals[0] += metrics["loss"]
-        run_totals[1] += metrics["ce"]
-        run_totals[2] += metrics["dice"]
-        run_count += 1
-
-        if accelerator.is_main_process and config.log_interval > 0 and (step % config.log_interval == 0 or step == 1):
-            avg = [v / max(run_count, 1) for v in run_totals]
-            elapsed, progress = scheduler.elapsed_seconds(), scheduler.progress()
-            loss_history.append({"step": float(step), "elapsed_s": elapsed, "progress": progress, "lr": current_lrs[0], "loss": avg[0], "ce": avg[1], "dice": avg[2]})
-            print(
-                f"[step {step:6d}] elapsed={elapsed:8.1f}s ({progress * 100:5.1f}%) "
-                f"lr={current_lrs[0]:.6f} loss={avg[0]:.4f} ce={avg[1]:.4f} dice={avg[2]:.4f}",
-                flush=True,
+            current_lrs = scheduler.step()
+            images, targets = next(batch_iter)
+            metrics = train_one_step(
+                model, images, targets, criterion, optimizer, accelerator, augmenter, config.grad_clip_norm, use_cl3d
             )
-            run_totals, run_count = [0.0, 0.0, 0.0], 0
+            step += 1
+            run_totals[0] += metrics["loss"]
+            run_totals[1] += metrics["ce"]
+            run_totals[2] += metrics["dice"]
+            run_count += 1
 
-        if accelerator.is_main_process and val_loader is not None and config.eval_interval_steps > 0 and step % config.eval_interval_steps == 0:
-            val_m = evaluate_val_loss(accelerator.unwrap_model(model), val_loader, criterion, accelerator, config.val_steps, use_cl3d)
-            print(f"[val   {step:6d}] val_loss={val_m['val_loss']:.4f} val_ce={val_m['val_ce']:.4f} val_dice={val_m['val_dice']:.4f}", flush=True)
-            if best_val_loss is None or val_m["val_loss"] < best_val_loss:
-                best_val_loss = val_m["val_loss"]
-                write_ckpt("best.pt", sync=True)
+            if accelerator.is_main_process and config.log_interval > 0 and (step % config.log_interval == 0 or step == 1):
+                now_log = time.monotonic()
+                avg = [v / max(run_count, 1) for v in run_totals]
+                elapsed, progress = scheduler.elapsed_seconds(), scheduler.progress()
+                steps_per_sec = run_count / max(now_log - last_log_time, 1e-6)
+                vram_gb = torch.cuda.max_memory_allocated(accelerator.device) / (1024.0**3) if accelerator.device.type == "cuda" else 0.0
+                loss_history.append({"step": float(step), "elapsed_s": elapsed, "progress": progress, "lr": current_lrs[0], "loss": avg[0], "ce": avg[1], "dice": avg[2]})
+                print(
+                    f"[step {step:6d}] elapsed={elapsed:8.1f}s ({progress * 100:5.1f}%) "
+                    f"lr={current_lrs[0]:.6f} loss={avg[0]:.4f} ce={avg[1]:.4f} dice={avg[2]:.4f} ({steps_per_sec:.2f} it/s)",
+                    flush=True,
+                )
+                if config.wandb_project:
+                    accelerator.log(
+                        {
+                            "train/loss": avg[0],
+                            "train/ce": avg[1],
+                            "train/dice": avg[2],
+                            "train/lr": current_lrs[0],
+                            "train/elapsed_s": elapsed,
+                            "train/progress": progress,
+                            "train/steps_per_sec": steps_per_sec,
+                            "system/vram_gb": vram_gb,
+                        },
+                        step=step,
+                    )
+                run_totals, run_count, last_log_time = [0.0, 0.0, 0.0], 0, now_log
 
-        if accelerator.is_main_process and save_interval_s > 0.0 and (time.monotonic() - last_save_time) >= save_interval_s:
+            if accelerator.is_main_process and val_loader is not None and config.eval_interval_steps > 0 and step % config.eval_interval_steps == 0:
+                val_m = evaluate_val_loss(accelerator.unwrap_model(model), val_loader, criterion, accelerator, config.val_steps, use_cl3d)
+                print(f"[val   {step:6d}] val_loss={val_m['val_loss']:.4f} val_ce={val_m['val_ce']:.4f} val_dice={val_m['val_dice']:.4f}", flush=True)
+                val_table_rows.append([float(step), float(scheduler.elapsed_seconds()), val_m["val_loss"], val_m["val_ce"], val_m["val_dice"]])
+                if config.wandb_project:
+                    accelerator.log({"val/loss": val_m["val_loss"], "val/ce": val_m["val_ce"], "val/dice": val_m["val_dice"]}, step=step)
+                if best_val_loss is None or val_m["val_loss"] < best_val_loss:
+                    best_val_loss = val_m["val_loss"]
+                    write_ckpt("best.pt", sync=True)
+
+            if accelerator.is_main_process and save_interval_s > 0.0 and (time.monotonic() - last_save_time) >= save_interval_s:
+                write_ckpt("latest.pt", sync=True)
+                last_save_time = time.monotonic()
+
+        accelerator.wait_for_everyone()
+        final_ckpt = output_dir / "final.pt"
+        if accelerator.is_main_process:
+            final_ckpt = write_ckpt("final.pt", sync=False)
             write_ckpt("latest.pt", sync=True)
-            last_save_time = time.monotonic()
+            if config.wandb_project and val_table_rows:
+                try:
+                    import wandb
 
-    accelerator.wait_for_everyone()
-    final_ckpt = output_dir / "final.pt"
-    if accelerator.is_main_process:
-        final_ckpt = write_ckpt("final.pt", sync=False)
-        write_ckpt("latest.pt", sync=True)
+                    if wandb.run is not None:
+                        wandb.log(
+                            {"eval/validation_history": wandb.Table(columns=["step", "elapsed_s", "val_loss", "val_ce", "val_dice"], data=val_table_rows)},
+                            step=step,
+                        )
+                except ImportError:
+                    pass
+    finally:
+        if config.wandb_project:
+            accelerator.end_training()
 
     summary: dict[str, Any] = {
         "task": task_spec.name,

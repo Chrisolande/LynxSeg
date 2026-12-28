@@ -9,6 +9,7 @@ build/
 tasks/
 runs/
 url.txt
+scripts/.kaggle_proxy_url
 *.pdf
 *.pt
 *.pth

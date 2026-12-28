@@ -284,6 +284,8 @@ def cli(
     use_ts_labels: Annotated[bool, typer.Option("--use-ts-labels")] = False,
     max_scans: Annotated[int | None, typer.Option("--max-scans")] = None,
     output_json: Annotated[Path | None, typer.Option("--output-json")] = None,
+    wandb_project: Annotated[str | None, typer.Option("--wandb-project", help="Optional W&B project to log eval tables.")] = None,
+    wandb_run_name: Annotated[str | None, typer.Option("--wandb-run-name")] = None,
 ) -> None:
     """Evaluate 3D Dice and NSD for FennecSeg predictions."""
     task_spec = load_task_spec(config, task)
@@ -294,6 +296,22 @@ def cli(
     if output_json is not None:
         output_json.parent.mkdir(parents=True, exist_ok=True)
         output_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    if wandb_project:
+        import wandb
+
+        tol_keys = [format_tolerance_key(t) for t in tolerances]
+        run = wandb.init(project=wandb_project, name=wandb_run_name or f"eval-{task}-{split}", config={"task": task, "split": split})
+        rows = [
+            [name, info["scans"], info["dice"], *(info[k] for k in tol_keys), info["included_in_mean"]]
+            for name, info in summary["per_structure"].items()
+        ]
+        run.log(
+            {
+                **{f"eval/{k}": v for k, v in summary["overall"].items() if v is not None},
+                "eval/per_structure": wandb.Table(columns=["structure", "scans", "dice", *tol_keys, "included"], data=rows),
+            }
+        )
+        run.finish()
 
 
 if __name__ == "__main__":
