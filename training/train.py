@@ -88,7 +88,7 @@ class TrainConfig:
     uf_delta: float = 0.6
     uf_gamma: float = 0.5
     cldice_weight: float = 0.15
-    cldice_iters: int = 5
+    cldice_iters: int = 3
     presence_weight: float = 0.20
     optimizer_name: str = "sgd"
     scheduler_name: str = "poly"

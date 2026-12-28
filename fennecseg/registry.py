@@ -102,10 +102,8 @@ class ModelMetadata(BaseModel):
                 "num_classes": num_classes,
                 "channels": [int(c) for c in raw_arch.get("channels", defaults["channels"])],
                 "enc_blocks": [int(b) for b in raw_arch.get("enc_blocks", defaults["enc_blocks"])],
-                "expansions": [int(r) for r in raw_arch.get("expansions", defaults["expansions"])],
                 "trunk_dilations": [int(d) for d in raw_arch.get("trunk_dilations", defaults["trunk_dilations"])],
-                "trunk_dense": bool(raw_arch.get("trunk_dense", defaults["trunk_dense"])),
-                "norm_groups": int(raw_arch.get("norm_groups", defaults["norm_groups"])),
+                "use_grn_stages": [bool(g) for g in raw_arch.get("use_grn_stages", defaults["use_grn_stages"])],
                 "deep_supervision": bool(raw_arch.get("deep_supervision", True)),
             }
         else:
@@ -278,10 +276,8 @@ def build_model_from_metadata(metadata: ModelMetadata) -> nn.Module:
             num_classes=int(arch["num_classes"]),
             channels=arch["channels"],
             enc_blocks=arch["enc_blocks"],
-            expansions=arch["expansions"],
             trunk_dilations=arch["trunk_dilations"],
-            trunk_dense=bool(arch["trunk_dense"]),
-            norm_groups=int(arch.get("norm_groups", 8)),
+            use_grn_stages=arch["use_grn_stages"],
             deep_supervision=bool(arch.get("deep_supervision", True)),
             preset=str(arch.get("preset", "base_d")),
         )

@@ -280,26 +280,29 @@ class SoftClDice3DLoss(nn.Module):
             return probs.sum() * 0.0
 
         cls_idx = torch.tensor(valid_classes, device=probs.device, dtype=torch.long)
-        pred_tub = probs.float().index_select(1, cls_idx)
-        gt_tub = torch.stack([(target == c).to(dtype=torch.float32) for c in valid_classes], dim=1)
+        # Run 3D morphological pooling in native probs dtype (FP16 under AMP) to keep VRAM compact.
+        work_dtype = probs.dtype if probs.dtype in (torch.float16, torch.bfloat16) else torch.float32
+        pred_tub = probs.index_select(1, cls_idx).to(dtype=work_dtype)
+        gt_tub = torch.stack([(target == c).to(dtype=work_dtype) for c in valid_classes], dim=1)
 
-        present = (gt_tub.sum(dim=(0, 2, 3, 4)) > 0.0).to(dtype=torch.float32)
+        present = (gt_tub.sum(dim=(0, 2, 3, 4), dtype=torch.float32) > 0.0).to(dtype=torch.float32)
         skel_pred = soft_skeleton3d(pred_tub, num_iters=self.num_iters)
         with torch.no_grad():
             skel_gt = soft_skeleton3d(gt_tub, num_iters=self.num_iters)
 
-        tprec = ((skel_pred * gt_tub).sum(dim=(0, 2, 3, 4)) + self.smooth) / (
-            skel_pred.sum(dim=(0, 2, 3, 4)) + self.smooth
+        tprec = ((skel_pred * gt_tub).sum(dim=(0, 2, 3, 4), dtype=torch.float32) + self.smooth) / (
+            skel_pred.sum(dim=(0, 2, 3, 4), dtype=torch.float32) + self.smooth
         )
-        tsens = ((skel_gt * pred_tub).sum(dim=(0, 2, 3, 4)) + self.smooth) / (
-            skel_gt.sum(dim=(0, 2, 3, 4)) + self.smooth
+        tsens = ((skel_gt * pred_tub).sum(dim=(0, 2, 3, 4), dtype=torch.float32) + self.smooth) / (
+            skel_gt.sum(dim=(0, 2, 3, 4), dtype=torch.float32) + self.smooth
         )
         cl_dice = (2.0 * tprec * tsens) / (tprec + tsens + self.smooth)
         per_class_loss = 1.0 - cl_dice
         return (per_class_loss * present).sum() / present.sum().clamp_min(1.0)
 
     def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        return self.forward_from_probs(F.softmax(logits.float(), dim=1), target)
+        probs = F.softmax(logits.float(), dim=1).to(dtype=logits.dtype)
+        return self.forward_from_probs(probs, target)
 
 
 class CWDLoss3D(nn.Module):
@@ -342,7 +345,7 @@ class LynxSegCompositeLoss(nn.Module):
         uf_gamma: float = 0.5,
         cldice_weight: float = 0.15,
         tubular_classes: Sequence[int] = (),
-        cldice_iters: int = 5,
+        cldice_iters: int = 3,
         presence_weight: float = 0.20,
         ds_weights: Sequence[float] = DEFAULT_DS_WEIGHTS,
         cwd_weight: float = 0.0,
@@ -418,7 +421,14 @@ class LynxSegCompositeLoss(nn.Module):
 
         total = total_seg
         if self.cldice_weight > 0.0 and self.cldice_loss.tubular_classes:
-            total = total + self.cldice_weight * self.cldice_loss(logits, target_long)
+            # Compute 3D soft-clDice at 3 mm (1/2 scale, SegLite-CT App. E3) for 8x lower VRAM & latency.
+            if deep_supervision:
+                cl_logits = deep_supervision[0]
+                cl_target = self.downsample_target(target_long, tuple(int(s) for s in cl_logits.shape[2:]))
+            else:
+                cl_logits = logits
+                cl_target = target_long
+            total = total + self.cldice_weight * self.cldice_loss(cl_logits, cl_target)
 
         if self.presence_weight > 0.0 and presence_logits is not None:
             num_fg = int(presence_logits.shape[1])

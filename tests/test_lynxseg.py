@@ -47,9 +47,9 @@ def test_lynxseg_preset_parameter_budgets() -> None:
     p_base = count_parameters(base)
     p_base_d = count_parameters(base_d)
 
-    assert 1_400_000 <= p_nano <= 2_100_000, f"Unexpected nano params: {p_nano}"
-    assert 6_200_000 <= p_base <= 7_400_000, f"Unexpected base params: {p_base}"
-    assert 9_500_000 <= p_base_d <= 10_800_000, f"Unexpected base_d params: {p_base_d}"
+    assert 3_200_000 <= p_nano <= 4_200_000, f"Unexpected nano params: {p_nano}"
+    assert 7_000_000 <= p_base <= 8_500_000, f"Unexpected base params: {p_base}"
+    assert 11_000_000 <= p_base_d <= 13_000_000, f"Unexpected base_d params: {p_base_d}"
     assert set(LYNXSEG_PRESETS) == {"nano", "base", "base_d"}
 
 
@@ -59,10 +59,8 @@ def test_lynxseg_forward_aux_and_feature_head_parity() -> None:
         num_classes=6,
         channels=(8, 16, 24, 32),
         enc_blocks=(1, 1, 1),
-        expansions=(2, 2, 2, 2),
         trunk_dilations=(1, 2, 1),
-        trunk_dense=True,
-        norm_groups=8,
+        use_grn_stages=(False, False, True, True),
         deep_supervision=True,
     )
     x = torch.randn(2, 1, 16, 16, 16)
@@ -135,10 +133,8 @@ def test_proposition1_feature_ring_streaming_exact_parity() -> None:
         num_classes=5,
         channels=(8, 16, 24, 32),
         enc_blocks=(1, 1, 1),
-        expansions=(2, 2, 2, 2),
         trunk_dilations=(1, 2, 1),
-        trunk_dense=True,
-        norm_groups=8,
+        use_grn_stages=(False, False, True, True),
     ).eval()
 
     metadata = ModelMetadata.model_validate(
