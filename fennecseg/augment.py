@@ -23,6 +23,11 @@ class AugmentConfig:
     shift_range: tuple[float, float] = (-0.1, 0.1)
     noise_prob: float = 0.15
     noise_variance_range: tuple[float, float] = (0.0, 0.1)
+    fov_trunc_prob: float = 0.0
+    fov_trunc_range: tuple[float, float] = (0.4, 1.0)
+    fov_air_value: float = -3.0
+    thick_slice_prob: float = 0.0
+    thick_slice_factor_range: tuple[float, float] = (1.5, 3.0)
     ignore_index: int = -100
 
 
@@ -164,6 +169,45 @@ class GPUAugmentation3D(nn.Module):
                 stds = torch.empty(batch_size, dtype=torch.float32).uniform_(var_lo, var_hi).sqrt()
                 stds = torch.where(noise_mask_cpu, stds, torch.zeros_like(stds))
                 out_img.add_(torch.randn_like(out_img) * stds.to(device=device).view(batch_size, 1, 1, 1, 1))
+
+        # 5. SynthSeg-style Z-axis thick-slice simulation (clinical slice-thickness robustness).
+        if cfg.thick_slice_prob > 0.0:
+            ts_mask_cpu = torch.rand(batch_size) < cfg.thick_slice_prob
+            if bool(ts_mask_cpu.any()):
+                d_len, h_len, w_len = int(out_img.shape[2]), int(out_img.shape[3]), int(out_img.shape[4])
+                lo_f, hi_f = float(cfg.thick_slice_factor_range[0]), float(cfg.thick_slice_factor_range[1])
+                for b_idx in ts_mask_cpu.nonzero(as_tuple=False).squeeze(-1).tolist():
+                    factor = float(torch.empty(1).uniform_(lo_f, hi_f).item())
+                    d_coarse = max(4, int(round(d_len / max(factor, 1.0))))
+                    if d_coarse < d_len:
+                        sub = out_img[b_idx : b_idx + 1]
+                        down = F.interpolate(sub, size=(d_coarse, h_len, w_len), mode="trilinear", align_corners=False)
+                        up = F.interpolate(down, size=(d_len, h_len, w_len), mode="trilinear", align_corners=False)
+                        out_img[b_idx : b_idx + 1] = up
+
+        # 6. SegLite-CT-style random FOV truncation (trains Organ-Presence Head on partial scans).
+        if cfg.fov_trunc_prob > 0.0:
+            fov_mask_cpu = torch.rand(batch_size) < cfg.fov_trunc_prob
+            if bool(fov_mask_cpu.any()):
+                d_len, h_len, w_len = int(out_img.shape[2]), int(out_img.shape[3]), int(out_img.shape[4])
+                lo_r, hi_r = float(cfg.fov_trunc_range[0]), float(cfg.fov_trunc_range[1])
+                for b_idx in fov_mask_cpu.nonzero(as_tuple=False).squeeze(-1).tolist():
+                    ratios = torch.empty(3).uniform_(lo_r, hi_r).tolist()
+                    spans = [max(4, min(ax_len, int(round(ax_len * r)))) for ax_len, r in zip((d_len, h_len, w_len), ratios)]
+                    starts = [
+                        int(torch.randint(0, ax_len - span + 1, (1,)).item()) if ax_len > span else 0
+                        for ax_len, span in zip((d_len, h_len, w_len), spans)
+                    ]
+                    keep = torch.zeros((d_len, h_len, w_len), device=device, dtype=torch.bool)
+                    keep[
+                        starts[0] : starts[0] + spans[0],
+                        starts[1] : starts[1] + spans[1],
+                        starts[2] : starts[2] + spans[2],
+                    ] = True
+                    air_fill = float(out_img[b_idx].min().item()) if cfg.fov_air_value is None else float(cfg.fov_air_value)
+                    out_img[b_idx, :, ~keep] = air_fill
+                    if out_tgt is not None:
+                        out_tgt[b_idx, :, ~keep] = 0
 
         out_img = out_img.to(dtype=orig_img_dtype)
         if out_tgt is None:

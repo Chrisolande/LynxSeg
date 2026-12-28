@@ -22,7 +22,12 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from fennecseg.augment import AugmentConfig, GPUAugmentation3D
-from fennecseg.losses import DiceCELoss
+from fennecseg.losses import (
+    DEFAULT_TUBULAR_CLASSES_BY_TASK,
+    DiceCELoss,
+    LynxSegCompositeLoss,
+)
+from fennecseg.lynxseg import LynxSeg3D, build_lynxseg
 from fennecseg.model import ResidualEncoderUNet3D, count_parameters, load_warm_start_weights
 from training.dataset import (
     DEFAULT_FG_PROB,
@@ -41,7 +46,10 @@ from training.scheduler import (
     DEFAULT_MOMENTUM,
     DEFAULT_POLY_POWER,
     DEFAULT_WEIGHT_DECAY,
+    ModelEMA,
     WallClockPolyScheduler,
+    WallClockWarmupCosineScheduler,
+    build_adamw_optimizer,
     build_optimizer,
 )
 
@@ -55,6 +63,7 @@ class TrainConfig:
     data_root: str
     output_dir: str = "runs/abdomen14"
     task: str = "abdomen14"
+    model_arch: str = "resenc_unet"
     config_path: str = str(DEFAULT_TASKS_YAML)
     stats_path: str | None = None
     compute_stats: bool = True
@@ -64,22 +73,41 @@ class TrainConfig:
     max_steps: int | None = None
     batch_size: int = 2
     patch_size: tuple[int, int, int] = DEFAULT_PATCH_SIZE
+    phase1_patch_size: tuple[int, int, int] | None = None
+    phase1_batch_size: int | None = None
+    phase1_fraction: float = 0.6
     num_workers: int = 0
     prefetch_factor: int = 2
     fg_prob: float = DEFAULT_FG_PROB
     use_weak_organ_weights: bool = False
+    loss_name: str = "dice_ce"
     loss_present_only: bool = True
     ce_weight: float = 1.0
     dice_weight: float = 1.0
+    uf_weight: float = 0.5
+    uf_delta: float = 0.6
+    uf_gamma: float = 0.5
+    cldice_weight: float = 0.15
+    cldice_iters: int = 5
+    presence_weight: float = 0.20
+    optimizer_name: str = "sgd"
+    scheduler_name: str = "poly"
     initial_lr: float = DEFAULT_INITIAL_LR
+    min_lr: float = 1e-5
+    warmup_steps: int = 500
     momentum: float = DEFAULT_MOMENTUM
     nesterov: bool = True
     weight_decay: float = DEFAULT_WEIGHT_DECAY
     poly_power: float = DEFAULT_POLY_POWER
+    ema_decay: float = 0.0
     use_amp: bool = True
     channels_last_3d: bool = False
     compile_model: bool = False
     use_augment: bool = True
+    spatial_prob: float = 0.3
+    rotation_deg: float = 15.0
+    fov_trunc_prob: float = 0.0
+    thick_slice_prob: float = 0.0
     grad_clip_norm: float = 12.0
     warm_start: str | None = None
     resume: str | None = None
@@ -108,8 +136,45 @@ class TrainConfig:
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["patch_size"] = list(self.patch_size)
+        if self.phase1_patch_size is not None:
+            data["phase1_patch_size"] = list(self.phase1_patch_size)
         data["budget_seconds"] = self.effective_budget_seconds()
         return data
+
+
+def build_training_model(model_arch: str, num_classes: int) -> nn.Module:
+    """Instantiate either ``LynxSeg3D`` or legacy ``ResidualEncoderUNet3D``."""
+    key = model_arch.strip().lower()
+    if key.startswith("lynxseg"):
+        return build_lynxseg(preset=key, num_classes=num_classes, deep_supervision=True)
+    if key in {"resenc", "resenc_unet", "fennecseg"}:
+        return ResidualEncoderUNet3D(num_classes=num_classes)
+    raise ValueError(
+        f"Unsupported model_arch {model_arch!r}. Choose 'resenc_unet', 'lynxseg_base_d', 'lynxseg_base', or 'lynxseg_nano'."
+    )
+
+
+def build_training_criterion(config: TrainConfig, task_spec: TaskSpec) -> nn.Module:
+    """Construct the configured segmentation loss function."""
+    key = config.loss_name.strip().lower()
+    if key == "lynxseg":
+        tubular = DEFAULT_TUBULAR_CLASSES_BY_TASK.get(task_spec.name, ())
+        return LynxSegCompositeLoss(
+            uf_weight=config.uf_weight,
+            uf_delta=config.uf_delta,
+            uf_gamma=config.uf_gamma,
+            cldice_weight=config.cldice_weight,
+            tubular_classes=tubular,
+            cldice_iters=config.cldice_iters,
+            presence_weight=config.presence_weight,
+        )
+    if key == "dice_ce":
+        return DiceCELoss(
+            ce_weight=config.ce_weight,
+            dice_weight=config.dice_weight,
+            present_only=config.loss_present_only,
+        )
+    raise ValueError(f"Unsupported loss_name {config.loss_name!r}. Choose 'dice_ce' or 'lynxseg'.")
 
 
 def load_kaggle_secrets_if_available() -> None:
@@ -143,7 +208,7 @@ def iter_infinite(loader: DataLoader) -> Iterator[tuple[torch.Tensor, torch.Tens
 
 
 def sync_distributed_schedule(
-    scheduler: WallClockPolyScheduler,
+    scheduler: WallClockPolyScheduler | WallClockWarmupCosineScheduler,
     accelerator: Accelerator,
     session_start: float,
     session_limit_seconds: float | None,
@@ -200,9 +265,9 @@ def load_or_compute_stats(
 
 def save_checkpoint(
     path: str | Path,
-    model: ResidualEncoderUNet3D,
+    model: nn.Module,
     optimizer: torch.optim.Optimizer,
-    scheduler: WallClockPolyScheduler,
+    scheduler: WallClockPolyScheduler | WallClockWarmupCosineScheduler,
     step: int,
     task_spec: TaskSpec,
     intensity_stats: dict[str, Any],
@@ -210,14 +275,16 @@ def save_checkpoint(
     best_val_loss: float | None = None,
     wandb_run_id: str | None = None,
     scaler_state_dict: dict[str, Any] | None = None,
+    ema: ModelEMA | None = None,
 ) -> Path:
     """Atomically save a resumable training checkpoint compatible with ``scripts/export_package.py``."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    export_state = ema.ema_model.state_dict() if ema is not None else model.state_dict()
     payload: dict[str, Any] = {
         "step": int(step),
-        "model_state_dict": model.state_dict(),
+        "model_state_dict": export_state,
         "model_config": model.config_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "scheduler_state_dict": scheduler.state_dict(),
@@ -229,6 +296,9 @@ def save_checkpoint(
         "train_config": config.to_dict(),
         "elapsed_seconds": float(scheduler.elapsed_seconds()),
     }
+    if ema is not None:
+        payload["online_model_state_dict"] = model.state_dict()
+        payload["ema_state_dict"] = ema.state_dict()
     if scaler_state_dict is not None:
         payload["scaler_state_dict"] = scaler_state_dict
     torch.save(payload, tmp_path)
@@ -285,14 +355,18 @@ def sync_checkpoint_remote(
 
 def load_checkpoint(
     ckpt_path: str | Path,
-    model: ResidualEncoderUNet3D,
+    model: nn.Module,
     optimizer: torch.optim.Optimizer | None = None,
-    scheduler: WallClockPolyScheduler | None = None,
+    scheduler: WallClockPolyScheduler | WallClockWarmupCosineScheduler | None = None,
     map_location: str | torch.device = "cpu",
+    ema: ModelEMA | None = None,
 ) -> dict[str, Any]:
-    """Restore model and optional optimizer/scheduler states from a checkpoint file."""
+    """Restore model and optional optimizer/scheduler/EMA states from a checkpoint file."""
     payload = torch.load(Path(ckpt_path), map_location=map_location, weights_only=False)
-    model.load_state_dict(payload["model_state_dict"], strict=True)
+    online_key = "online_model_state_dict" if "online_model_state_dict" in payload else "model_state_dict"
+    model.load_state_dict(payload[online_key], strict=True)
+    if ema is not None and "ema_state_dict" in payload:
+        ema.load_state_dict(payload["ema_state_dict"])
     if optimizer is not None and "optimizer_state_dict" in payload:
         optimizer.load_state_dict(payload["optimizer_state_dict"])
     if scheduler is not None and "scheduler_state_dict" in payload:
@@ -303,17 +377,20 @@ def load_checkpoint(
 def evaluate_val_loss(
     model: nn.Module,
     val_loader: DataLoader,
-    criterion: DiceCELoss,
+    criterion: nn.Module,
     accelerator: Accelerator,
     max_batches: int = 10,
     use_channels_last_3d: bool = False,
     val_seed: int = 12345,
 ) -> dict[str, float]:
-    """Compute deterministic mean validation total, CE, and Dice loss over held-out patches."""
+    """Compute deterministic val loss + exact argmax C x C confusion-matrix mean foreground Dice."""
     was_training = model.training
     model.eval()
     if isinstance(val_loader.dataset, TotalSegmentatorDataset):
         val_loader.dataset.set_rng_seed(val_seed)
+    base_model = getattr(model, "_orig_mod", model)
+    num_classes = int(getattr(base_model, "num_classes", 15))
+    conf_mat = torch.zeros((num_classes, num_classes), device=accelerator.device, dtype=torch.int64)
     totals = torch.zeros(3, device=accelerator.device, dtype=torch.float32)
     count = 0
     with torch.inference_mode():
@@ -323,8 +400,24 @@ def evaluate_val_loss(
                 images = images.to(memory_format=torch.channels_last_3d)
             targets = targets.to(accelerator.device, non_blocking=True)
             with accelerator.autocast():
-                logits = model(images)
-            total_loss, ce_loss, dice_loss = criterion.forward_with_components(logits, targets)
+                if isinstance(criterion, LynxSegCompositeLoss) and callable(getattr(base_model, "forward_with_aux", None)):
+                    aux_out = base_model.forward_with_aux(images)
+                    logits = aux_out.logits
+                    total_loss, ce_loss, dice_loss = criterion.forward_with_components(
+                        logits,
+                        targets,
+                        deep_supervision=aux_out.deep_supervision,
+                        presence_logits=aux_out.presence_logits,
+                    )
+                else:
+                    logits = model(images)
+                    total_loss, ce_loss, dice_loss = criterion.forward_with_components(logits, targets)
+            preds = logits.argmax(dim=1).reshape(-1)
+            tgts = targets.long().reshape(-1)
+            valid = (tgts >= 0) & (tgts < num_classes)
+            idx = tgts[valid] * num_classes + preds[valid]
+            conf_mat.view(-1).scatter_add_(0, idx, torch.ones_like(idx, dtype=torch.int64))
+
             totals[0] += total_loss.detach()
             totals[1] += ce_loss.detach()
             totals[2] += dice_loss.detach()
@@ -335,14 +428,43 @@ def evaluate_val_loss(
         model.train()
     denom = max(count, 1)
     vals = (totals / float(denom)).cpu().tolist()
-    return {"val_loss": float(vals[0]), "val_ce": float(vals[1]), "val_dice": float(vals[2]), "val_batches": float(count)}
+
+    cm = conf_mat.cpu().to(dtype=torch.float64)
+    tp = torch.diag(cm)[1:]
+    gt_sum = cm.sum(dim=1)[1:]
+    pred_sum = cm.sum(dim=0)[1:]
+    present = (gt_sum + pred_sum) > 0
+    if bool(present.any()):
+        mean_fg_dice = float(((2.0 * tp[present]) / (gt_sum[present] + pred_sum[present])).mean().item())
+    else:
+        mean_fg_dice = 0.0
+
+    return {
+        "val_loss": float(vals[0]),
+        "val_ce": float(vals[1]),
+        "val_dice": float(vals[2]),
+        "val_mean_dice": mean_fg_dice,
+        "val_batches": float(count),
+    }
+
+
+def unpack_model_outputs(
+    outputs: torch.Tensor | tuple[torch.Tensor, ...],
+) -> tuple[torch.Tensor, tuple[torch.Tensor, ...], torch.Tensor | None]:
+    """Normalize plain logits or ``(logits, *ds_logits, presence_logits)`` tuple outputs."""
+    if isinstance(outputs, tuple):
+        logits = outputs[0]
+        presence_logits = outputs[-1] if len(outputs) >= 2 else None
+        ds_logits = outputs[1:-1] if len(outputs) > 2 else ()
+        return logits, ds_logits, presence_logits
+    return outputs, (), None
 
 
 def train_one_step(
     model: nn.Module,
     images: torch.Tensor,
     targets: torch.Tensor,
-    criterion: DiceCELoss,
+    criterion: nn.Module,
     optimizer: torch.optim.Optimizer,
     accelerator: Accelerator,
     augmenter: GPUAugmentation3D | None = None,
@@ -358,8 +480,17 @@ def train_one_step(
 
     optimizer.zero_grad(set_to_none=True)
     with accelerator.autocast():
-        logits = model(images)
-        total_loss, ce_loss, dice_loss = criterion.forward_with_components(logits, targets)
+        raw_out = model(images)
+        logits, ds_logits, presence_logits = unpack_model_outputs(raw_out)
+        if isinstance(criterion, LynxSegCompositeLoss):
+            total_loss, ce_loss, dice_loss = criterion.forward_with_components(
+                logits,
+                targets,
+                deep_supervision=ds_logits,
+                presence_logits=presence_logits,
+            )
+        else:
+            total_loss, ce_loss, dice_loss = criterion.forward_with_components(logits, targets)
 
     accelerator.backward(total_loss)
     if grad_clip_norm > 0.0 and accelerator.sync_gradients:
@@ -425,18 +556,36 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
     clip_bounds = (float(intensity_stats["clip_bounds"][0]), float(intensity_stats["clip_bounds"][1]))
     mean_val, std_val = float(intensity_stats["mean"]), float(intensity_stats["std"])
 
-    train_ds = TotalSegmentatorDataset(
-        train_cases, task_spec, config.patch_size, config.fg_prob, config.use_weak_organ_weights,
-        True, clip_bounds, mean_val, std_val, config.cache_in_memory, config.cache_max_items,
-        patches_per_case=config.patches_per_case,
-        seed=config.seed + accelerator.process_index,
-    )
-    train_loader = build_dataloader(
-        train_ds, config.batch_size, True, config.num_workers,
-        pin_memory=config.pin_memory and accelerator.device.type == "cuda",
-        drop_last=len(train_ds) >= config.batch_size,
-        prefetch_factor=config.prefetch_factor,
-    )
+    def build_phase_loader(patch_sz: tuple[int, int, int], bs: int) -> DataLoader:
+        ds = TotalSegmentatorDataset(
+            train_cases,
+            task_spec,
+            patch_sz,
+            config.fg_prob,
+            config.use_weak_organ_weights,
+            True,
+            clip_bounds,
+            mean_val,
+            std_val,
+            config.cache_in_memory,
+            config.cache_max_items,
+            patches_per_case=config.patches_per_case,
+            seed=config.seed + accelerator.process_index,
+        )
+        return build_dataloader(
+            ds,
+            bs,
+            True,
+            config.num_workers,
+            pin_memory=config.pin_memory and accelerator.device.type == "cuda",
+            drop_last=len(ds) >= bs,
+            prefetch_factor=config.prefetch_factor,
+        )
+
+    use_pgps = config.phase1_patch_size is not None and 0.0 < config.phase1_fraction < 1.0
+    p1_patch = config.phase1_patch_size if use_pgps else config.patch_size
+    p1_bs = int(config.phase1_batch_size) if (use_pgps and config.phase1_batch_size is not None) else config.batch_size
+    train_loader = build_phase_loader(p1_patch, p1_bs)
 
     val_loader: DataLoader | None = None
     if val_cases and config.eval_interval_steps > 0:
@@ -450,7 +599,9 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
             pin_memory=config.pin_memory and accelerator.device.type == "cuda", drop_last=False,
         )
 
-    raw_model = ResidualEncoderUNet3D(num_classes=task_spec.num_classes)
+    raw_model = build_training_model(config.model_arch, num_classes=task_spec.num_classes)
+    if isinstance(raw_model, LynxSeg3D) and config.loss_name.strip().lower() == "lynxseg":
+        raw_model.return_aux = True
     if use_cl3d:
         raw_model = raw_model.to(memory_format=torch.channels_last_3d)
     param_count = count_parameters(raw_model)
@@ -464,23 +615,65 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
             print(f"[warm-start] Loaded {len(warm_loaded)} tensors, skipped {len(warm_skipped)} from {config.warm_start}", flush=True)
 
     raw_model = raw_model.to(accelerator.device)
-    optimizer = build_optimizer(raw_model, config.initial_lr, config.momentum, config.nesterov, config.weight_decay)
-    scheduler = WallClockPolyScheduler(optimizer, budget_seconds=budget_seconds, initial_lr=config.initial_lr, power=config.poly_power)
-    criterion = DiceCELoss(ce_weight=config.ce_weight, dice_weight=config.dice_weight, present_only=config.loss_present_only)
-    augmenter = GPUAugmentation3D(AugmentConfig()) if config.use_augment else None
+    if config.optimizer_name.strip().lower() == "adamw":
+        optimizer: torch.optim.Optimizer = build_adamw_optimizer(
+            raw_model, lr=config.initial_lr, weight_decay=config.weight_decay
+        )
+    else:
+        optimizer = build_optimizer(
+            raw_model, config.initial_lr, config.momentum, config.nesterov, config.weight_decay
+        )
+
+    if config.scheduler_name.strip().lower() == "cosine":
+        scheduler: WallClockPolyScheduler | WallClockWarmupCosineScheduler = WallClockWarmupCosineScheduler(
+            optimizer,
+            budget_seconds=budget_seconds,
+            initial_lr=config.initial_lr,
+            min_lr=config.min_lr,
+            warmup_steps=config.warmup_steps,
+        )
+    else:
+        scheduler = WallClockPolyScheduler(
+            optimizer, budget_seconds=budget_seconds, initial_lr=config.initial_lr, power=config.poly_power
+        )
+
+    criterion = build_training_criterion(config, task_spec)
+    air_fill_norm = (float(clip_bounds[0]) - float(mean_val)) / max(float(std_val), 1e-6)
+    augmenter = (
+        GPUAugmentation3D(
+            AugmentConfig(
+                spatial_prob=config.spatial_prob,
+                rotation_deg=(-abs(config.rotation_deg), abs(config.rotation_deg)),
+                fov_trunc_prob=config.fov_trunc_prob,
+                fov_air_value=air_fill_norm,
+                thick_slice_prob=config.thick_slice_prob,
+            )
+        )
+        if config.use_augment
+        else None
+    )
+    ema = ModelEMA(raw_model, decay=config.ema_decay) if config.ema_decay > 0.0 else None
 
     step = 0
     best_val_loss: float | None = None
     active_wandb_id: str | None = config.wandb_run_id
     resumed_scaler_state: dict[str, Any] | None = None
     if config.resume:
-        payload = load_checkpoint(config.resume, raw_model, optimizer, scheduler, map_location=accelerator.device)
+        payload = load_checkpoint(config.resume, raw_model, optimizer, scheduler, map_location=accelerator.device, ema=ema)
         step = int(payload.get("step", 0))
         best_val_loss = payload.get("best_val_loss")
         active_wandb_id = active_wandb_id or payload.get("wandb_run_id")
         resumed_scaler_state = payload.get("scaler_state_dict")
         if accelerator.is_main_process:
             print(f"[resume] Resumed from {config.resume} at step {step}", flush=True)
+
+    # If resuming already past PGPS phase1_fraction, start directly in Phase 2.
+    in_phase2 = not use_pgps
+    if use_pgps and scheduler.progress() >= config.phase1_fraction:
+        in_phase2 = True
+        train_loader = build_phase_loader(config.patch_size, config.batch_size)
+        if accelerator.is_main_process:
+            print(f"[pgps] Resumed past phase1_fraction={config.phase1_fraction:.2f}; starting in Phase 2 {config.patch_size} bs={config.batch_size}", flush=True)
 
     if config.compile_model and hasattr(torch, "compile"):
         raw_model = torch.compile(raw_model)
@@ -552,9 +745,11 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
 
     def write_ckpt(filename: str, sync: bool = False, wait_sync: bool = False) -> Path:
         scaler_state = accelerator.scaler.state_dict() if accelerator.scaler is not None else None
+        unwrapped = accelerator.unwrap_model(model)
+        base_mod = getattr(unwrapped, "_orig_mod", unwrapped)
         ckpt = save_checkpoint(
-            output_dir / filename, accelerator.unwrap_model(model), optimizer, scheduler,
-            step, task_spec, intensity_stats, config, best_val_loss, active_wandb_id, scaler_state,
+            output_dir / filename, base_mod, optimizer, scheduler,
+            step, task_spec, intensity_stats, config, best_val_loss, active_wandb_id, scaler_state, ema=ema,
         )
         if sync and (config.hub_checkpoint_repo or config.kaggle_dataset_slug):
             if wait_sync:
@@ -607,11 +802,28 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
                 if scheduler.start_time is not None
                 else None
             )
+            if not in_phase2 and (synced_elapsed / budget_seconds) >= config.phase1_fraction:
+                in_phase2 = True
+                phase2_loader = build_phase_loader(config.patch_size, config.batch_size)
+                train_loader = accelerator.prepare(phase2_loader)
+                batch_iter = iter_infinite(train_loader)
+                if accelerator.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                if accelerator.is_main_process:
+                    print(
+                        f"[pgps] Switching to Phase 2 at step {step} ({synced_elapsed / budget_seconds * 100:.1f}%): "
+                        f"patch={config.patch_size} bs={config.batch_size}",
+                        flush=True,
+                    )
+
             current_lrs = scheduler.step(now=synced_now)
             images, targets = next(batch_iter)
             loss_t, ce_t, dice_t = train_one_step(
                 model, images, targets, criterion, optimizer, accelerator, augmenter, config.grad_clip_norm, use_cl3d
             )
+            if ema is not None:
+                unwrapped = accelerator.unwrap_model(model)
+                ema.update(getattr(unwrapped, "_orig_mod", unwrapped))
             step += 1
             run_totals[0] += loss_t
             run_totals[1] += ce_t
@@ -650,19 +862,46 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
 
             if val_loader is not None and config.eval_interval_steps > 0 and step % config.eval_interval_steps == 0:
                 if accelerator.is_main_process:
+                    eval_model = ema.ema_model if ema is not None else accelerator.unwrap_model(model)
                     val_m = evaluate_val_loss(
-                        accelerator.unwrap_model(model), val_loader, criterion, accelerator, config.val_steps, use_cl3d
+                        eval_model, val_loader, criterion, accelerator, config.val_steps, use_cl3d
                     )
-                    print(f"[val   {step:6d}] val_loss={val_m['val_loss']:.4f} val_ce={val_m['val_ce']:.4f} val_dice={val_m['val_dice']:.4f}", flush=True)
-                    val_table_rows.append([float(step), float(scheduler.elapsed_seconds()), val_m["val_loss"], val_m["val_ce"], val_m["val_dice"]])
+                    print(
+                        f"[val   {step:6d}] val_loss={val_m['val_loss']:.4f} val_ce={val_m['val_ce']:.4f} "
+                        f"val_dice_loss={val_m['val_dice']:.4f} val_mean_dice={val_m['val_mean_dice']:.4f}",
+                        flush=True,
+                    )
+                    val_table_rows.append(
+                        [
+                            float(step),
+                            float(scheduler.elapsed_seconds()),
+                            val_m["val_loss"],
+                            val_m["val_ce"],
+                            val_m["val_dice"],
+                            val_m["val_mean_dice"],
+                        ]
+                    )
                     if config.wandb_project:
-                        accelerator.log({"val/loss": val_m["val_loss"], "val/ce": val_m["val_ce"], "val/dice": val_m["val_dice"]}, step=step)
+                        accelerator.log(
+                            {
+                                "val/loss": val_m["val_loss"],
+                                "val/ce": val_m["val_ce"],
+                                "val/dice": val_m["val_dice"],
+                                "val/mean_dice": val_m["val_mean_dice"],
+                            },
+                            step=step,
+                        )
                         try:
                             import wandb
 
                             if wandb.run is not None:
                                 wandb.log(
-                                    {"eval/validation_history": wandb.Table(columns=["step", "elapsed_s", "val_loss", "val_ce", "val_dice"], data=val_table_rows)},
+                                    {
+                                        "eval/validation_history": wandb.Table(
+                                            columns=["step", "elapsed_s", "val_loss", "val_ce", "val_dice", "val_mean_dice"],
+                                            data=val_table_rows,
+                                        )
+                                    },
                                     step=step,
                                 )
                         except ImportError:
@@ -689,7 +928,12 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
 
                     if wandb.run is not None:
                         wandb.log(
-                            {"eval/validation_history": wandb.Table(columns=["step", "elapsed_s", "val_loss", "val_ce", "val_dice"], data=val_table_rows)},
+                            {
+                                "eval/validation_history": wandb.Table(
+                                    columns=["step", "elapsed_s", "val_loss", "val_ce", "val_dice", "val_mean_dice"],
+                                    data=val_table_rows,
+                                )
+                            },
                             step=step,
                         )
                 except ImportError:

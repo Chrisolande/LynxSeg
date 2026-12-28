@@ -240,7 +240,13 @@ class ResidualEncoderUNet3D(nn.Module):
                 if module.bias is not None:
                     nn.init.zeros_(module.bias)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    @property
+    def feature_channels(self) -> int:
+        """Decoder output feature width ``F`` entering ``seg_head``."""
+        return self.channels[0]
+
+    def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+        """Return pre-head decoder features ``(B, F, D, H, W)`` for streaming inference."""
         features = []
         h = self.stem(x)
         for stage in self.encoder:
@@ -251,13 +257,15 @@ class ResidualEncoderUNet3D(nn.Module):
         for dec_idx, dec_stage in enumerate(self.decoder):
             skip = features[len(features) - 2 - dec_idx]
             out = dec_stage(out, skip)
+        return out
 
-        logits = self.seg_head(out)
-        return logits
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.seg_head(self.forward_features(x))
 
     def config_dict(self) -> dict:
         """Return serializable architecture configuration."""
         return {
+            "arch_type": "resenc_unet",
             "in_channels": self.in_channels,
             "num_classes": self.num_classes,
             "channels": list(self.channels),

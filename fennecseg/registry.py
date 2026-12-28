@@ -7,8 +7,10 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn as nn
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from fennecseg.lynxseg import LYNXSEG_PRESETS, LynxSeg3D
 from fennecseg.model import (
     DEFAULT_BLOCKS_PER_STAGE,
     DEFAULT_CHANNELS,
@@ -89,15 +91,34 @@ class ModelMetadata(BaseModel):
         num_classes = int(raw_arch.get("num_classes", len(self.label_map) if self.label_map else 15))
         if self.label_map and 0 not in self.label_map and num_classes == len(self.label_map) + 1:
             self.label_map[0] = "background"
-        self.architecture = {
-            "in_channels": int(raw_arch.get("in_channels", 1)),
-            "num_classes": num_classes,
-            "channels": [int(c) for c in raw_arch.get("channels", DEFAULT_CHANNELS)],
-            "blocks_per_stage": [int(b) for b in raw_arch.get("blocks_per_stage", DEFAULT_BLOCKS_PER_STAGE)],
-            "strides": [int(s) for s in raw_arch.get("strides", DEFAULT_STRIDES)],
-            "negative_slope": float(raw_arch.get("negative_slope", 0.01)),
-            "deep_supervision": bool(raw_arch.get("deep_supervision", False)),
-        }
+        arch_type = str(raw_arch.get("arch_type", "resenc_unet")).lower()
+        if arch_type == "lynxseg":
+            preset = str(raw_arch.get("preset", "base_d")).lower()
+            defaults = LYNXSEG_PRESETS.get(preset, LYNXSEG_PRESETS["base_d"])
+            self.architecture = {
+                "arch_type": "lynxseg",
+                "preset": preset,
+                "in_channels": int(raw_arch.get("in_channels", 1)),
+                "num_classes": num_classes,
+                "channels": [int(c) for c in raw_arch.get("channels", defaults["channels"])],
+                "enc_blocks": [int(b) for b in raw_arch.get("enc_blocks", defaults["enc_blocks"])],
+                "expansions": [int(r) for r in raw_arch.get("expansions", defaults["expansions"])],
+                "trunk_dilations": [int(d) for d in raw_arch.get("trunk_dilations", defaults["trunk_dilations"])],
+                "trunk_dense": bool(raw_arch.get("trunk_dense", defaults["trunk_dense"])),
+                "norm_groups": int(raw_arch.get("norm_groups", defaults["norm_groups"])),
+                "deep_supervision": bool(raw_arch.get("deep_supervision", True)),
+            }
+        else:
+            self.architecture = {
+                "arch_type": "resenc_unet",
+                "in_channels": int(raw_arch.get("in_channels", 1)),
+                "num_classes": num_classes,
+                "channels": [int(c) for c in raw_arch.get("channels", DEFAULT_CHANNELS)],
+                "blocks_per_stage": [int(b) for b in raw_arch.get("blocks_per_stage", DEFAULT_BLOCKS_PER_STAGE)],
+                "strides": [int(s) for s in raw_arch.get("strides", DEFAULT_STRIDES)],
+                "negative_slope": float(raw_arch.get("negative_slope", 0.01)),
+                "deep_supervision": bool(raw_arch.get("deep_supervision", False)),
+            }
         return self
 
     @property
@@ -127,7 +148,7 @@ class ModelMetadata(BaseModel):
 class LoadedModel:
     """Container for an instantiated model, its metadata, package path, and device."""
 
-    model: ResidualEncoderUNet3D
+    model: nn.Module
     metadata: ModelMetadata
     package_dir: Path
     device: torch.device
@@ -248,9 +269,22 @@ def save_metadata(metadata: ModelMetadata, out_path: str | Path) -> Path:
     return path
 
 
-def build_model_from_metadata(metadata: ModelMetadata) -> ResidualEncoderUNet3D:
-    """Instantiate ResidualEncoderUNet3D from ModelMetadata architecture settings."""
+def build_model_from_metadata(metadata: ModelMetadata) -> nn.Module:
+    """Instantiate ``LynxSeg3D`` or ``ResidualEncoderUNet3D`` from ``ModelMetadata``."""
     arch = metadata.architecture
+    if str(arch.get("arch_type", "resenc_unet")).lower() == "lynxseg":
+        return LynxSeg3D(
+            in_channels=int(arch["in_channels"]),
+            num_classes=int(arch["num_classes"]),
+            channels=arch["channels"],
+            enc_blocks=arch["enc_blocks"],
+            expansions=arch["expansions"],
+            trunk_dilations=arch["trunk_dilations"],
+            trunk_dense=bool(arch["trunk_dense"]),
+            norm_groups=int(arch.get("norm_groups", 8)),
+            deep_supervision=bool(arch.get("deep_supervision", True)),
+            preset=str(arch.get("preset", "base_d")),
+        )
     return ResidualEncoderUNet3D(
         in_channels=int(arch["in_channels"]),
         num_classes=int(arch["num_classes"]),

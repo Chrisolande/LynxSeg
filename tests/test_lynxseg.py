@@ -1,0 +1,304 @@
+"""Fast unit, math-parity, streaming, and end-to-end smoke tests for LynxSeg3D."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from fennecseg.augment import AugmentConfig, GPUAugmentation3D
+from fennecseg.inference import (
+    InferenceConfig,
+    predict_array,
+    supports_feature_ring_streaming,
+)
+from fennecseg.losses import (
+    AsymmetricUnifiedFocalLoss,
+    CWDLoss3D,
+    LynxSegCompositeLoss,
+    SoftClDice3DLoss,
+)
+from fennecseg.lynxseg import (
+    LYNXSEG_PRESETS,
+    LynxSeg3D,
+    build_lynxseg,
+    upkern_load_state_dict,
+)
+from fennecseg.model import count_parameters
+from fennecseg.registry import LoadedModel, ModelMetadata, load_package
+from scripts.export_package import export_package
+from training.scheduler import (
+    ModelEMA,
+    WallClockWarmupCosineScheduler,
+    build_adamw_optimizer,
+)
+from training.train import TrainConfig, run_training
+
+
+def test_lynxseg_preset_parameter_budgets() -> None:
+    """Verify exact analytical parameter budgets for all 3 LynxSeg3D tiers."""
+    nano = build_lynxseg("nano", num_classes=15)
+    base = build_lynxseg("base", num_classes=15)
+    base_d = build_lynxseg("base_d", num_classes=15)
+
+    p_nano = count_parameters(nano)
+    p_base = count_parameters(base)
+    p_base_d = count_parameters(base_d)
+
+    assert 1_400_000 <= p_nano <= 2_100_000, f"Unexpected nano params: {p_nano}"
+    assert 6_200_000 <= p_base <= 7_400_000, f"Unexpected base params: {p_base}"
+    assert 9_500_000 <= p_base_d <= 10_800_000, f"Unexpected base_d params: {p_base_d}"
+    assert set(LYNXSEG_PRESETS) == {"nano", "base", "base_d"}
+
+
+def test_lynxseg_forward_aux_and_feature_head_parity() -> None:
+    """Verify forward, forward_features, deep supervision shapes, presence logits, and gradients."""
+    model = LynxSeg3D(
+        num_classes=6,
+        channels=(8, 16, 24, 32),
+        enc_blocks=(1, 1, 1),
+        expansions=(2, 2, 2, 2),
+        trunk_dilations=(1, 2, 1),
+        trunk_dense=True,
+        norm_groups=8,
+        deep_supervision=True,
+    )
+    x = torch.randn(2, 1, 16, 16, 16)
+    aux = model.forward_with_aux(x)
+    assert aux.logits.shape == (2, 6, 16, 16, 16)
+    assert aux.features.shape == (2, 8, 16, 16, 16)
+    assert aux.presence_logits.shape == (2, 5)
+    assert len(aux.deep_supervision) == 3
+    assert aux.deep_supervision[0].shape == (2, 6, 8, 8, 8)
+    assert aux.deep_supervision[1].shape == (2, 6, 4, 4, 4)
+    assert aux.deep_supervision[2].shape == (2, 6, 2, 2, 2)
+
+    # Exact linear head parity required by Proposition 1 streaming.
+    model.eval()
+    with torch.no_grad():
+        direct = model(x)
+        via_feats = model.seg_head(model.forward_features(x))
+        assert torch.allclose(direct, via_feats, atol=1e-6)
+        assert supports_feature_ring_streaming(model)
+
+    # Return-aux tuple mode (used by DDP + torch.compile) must match forward_with_aux.
+    model.train()
+    model.return_aux = True
+    out_tuple = model(x)
+    assert isinstance(out_tuple, tuple) and len(out_tuple) == 5
+    loss_fn = LynxSegCompositeLoss(tubular_classes=(2, 4), cldice_iters=2)
+    target = torch.randint(0, 6, (2, 16, 16, 16))
+    total, focal_ce, tversky = loss_fn.forward_with_components(
+        out_tuple[0], target, deep_supervision=out_tuple[1:4], presence_logits=out_tuple[4]
+    )
+    assert torch.isfinite(total) and torch.isfinite(focal_ce) and torch.isfinite(tversky)
+    total.backward()
+    # Every trainable parameter should receive a finite gradient.
+    for name, param in model.named_parameters():
+        assert param.grad is not None, f"Missing gradient on {name}"
+        assert torch.isfinite(param.grad).all(), f"Non-finite gradient on {name}"
+
+
+def test_losses_unified_focal_cldice_and_cwd() -> None:
+    """Verify AsymmetricUnifiedFocalLoss, SoftClDice3DLoss, and CWDLoss3D math & gradients."""
+    torch.manual_seed(0)
+    logits = torch.randn(2, 5, 8, 8, 8, requires_grad=True)
+    target = torch.zeros(2, 8, 8, 8, dtype=torch.long)
+    target[:, 2:6, 3:5, 3:5] = 1
+    target[:, 1:7, 4:5, 4:5] = 3
+
+    uf = AsymmetricUnifiedFocalLoss(weight=0.5, delta=0.6, gamma=0.5)
+    total, fce, ftv = uf.forward_with_components(logits, target)
+    assert torch.isfinite(total) and float(total.detach()) > 0.0
+    assert torch.isfinite(fce) and torch.isfinite(ftv)
+
+    cl = SoftClDice3DLoss(tubular_classes=(3,), num_iters=2)
+    cl_val = cl(logits, target)
+    assert torch.isfinite(cl_val) and 0.0 <= float(cl_val.detach()) <= 1.0
+
+    teacher = logits.detach() + 0.1 * torch.randn_like(logits)
+    cwd = CWDLoss3D(temperature=4.0)
+    cwd_val = cwd(logits, teacher)
+    assert torch.isfinite(cwd_val) and float(cwd_val.detach()) >= 0.0
+    assert float(cwd(teacher, teacher).detach()) == pytest.approx(0.0, abs=1e-6)
+
+    (total + 0.15 * cl_val + 0.1 * cwd_val).backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
+def test_proposition1_feature_ring_streaming_exact_parity() -> None:
+    """Verify streaming_feature_ring_inference matches canonical sliding-window + slab resample."""
+    torch.manual_seed(7)
+    model = LynxSeg3D(
+        num_classes=5,
+        channels=(8, 16, 24, 32),
+        enc_blocks=(1, 1, 1),
+        expansions=(2, 2, 2, 2),
+        trunk_dilations=(1, 2, 1),
+        trunk_dense=True,
+        norm_groups=8,
+    ).eval()
+
+    metadata = ModelMetadata.model_validate(
+        {
+            "task": "test_lynx",
+            "version": "0.1.0",
+            "architecture": model.config_dict(),
+            "label_map": {0: "bg", 1: "a", 2: "b", 3: "c", 4: "d"},
+            "spacing": 1.5,
+            "clip_bounds": (-500.0, 500.0),
+            "mean": 0.0,
+            "std": 100.0,
+            "window_size": (16, 16, 16),
+            "step_size": 0.5,
+        }
+    )
+    loaded = LoadedModel(model=model, metadata=metadata, package_dir=Path("."), device=torch.device("cpu"))
+
+    rng = np.random.default_rng(123)
+    vol = rng.uniform(-600.0, 400.0, size=(28, 24, 24)).astype(np.float32)
+    # Keep a clear body interior above -500 HU so body crop is non-trivial.
+    vol[4:24, 3:21, 3:21] = rng.uniform(-100.0, 300.0, size=(20, 18, 18)).astype(np.float32)
+
+    for spacing in ((1.5, 1.5, 1.5), (2.25, 1.2, 1.2)):
+        cfg_canonical = InferenceConfig(
+            window_size=(16, 16, 16),
+            step_size=0.5,
+            use_amp=False,
+            use_feature_ring=False,
+            presence_threshold=0.0,
+        )
+        cfg_streaming = InferenceConfig(
+            window_size=(16, 16, 16),
+            step_size=0.5,
+            use_amp=False,
+            use_feature_ring=True,
+            presence_threshold=0.0,
+        )
+        pred_canon = predict_array(loaded, vol, spacing_zyx=spacing, config=cfg_canonical)
+        pred_stream = predict_array(loaded, vol, spacing_zyx=spacing, config=cfg_streaming)
+        assert pred_canon.shape == pred_stream.shape == vol.shape
+        agreement = float(np.mean(pred_canon == pred_stream))
+        assert agreement >= 0.999, f"Streaming parity {agreement:.6f} < 0.999 for spacing={spacing}"
+
+    # Verify high presence threshold cleanly suppresses foreground labels.
+    cfg_gated = InferenceConfig(
+        window_size=(16, 16, 16),
+        step_size=0.5,
+        use_amp=False,
+        use_feature_ring=True,
+        presence_threshold=0.999999,
+    )
+    pred_gated = predict_array(loaded, vol, spacing_zyx=(1.5, 1.5, 1.5), config=cfg_gated)
+    assert int(pred_gated.max()) == 0
+
+
+def test_clinical_augmentations_fov_truncation_and_thick_slice() -> None:
+    """Verify FOV truncation zeros out-of-box labels and thick-slice preserves shapes."""
+    torch.manual_seed(42)
+    aug = GPUAugmentation3D(
+        AugmentConfig(
+            spatial_prob=0.0,
+            mult_scale_prob=0.0,
+            shift_prob=0.0,
+            noise_prob=0.0,
+            fov_trunc_prob=1.0,
+            fov_trunc_range=(0.5, 0.5),
+            fov_air_value=-5.0,
+            thick_slice_prob=1.0,
+            thick_slice_factor_range=(2.0, 2.0),
+        )
+    )
+    img = torch.ones(2, 1, 16, 16, 16)
+    tgt = torch.ones(2, 16, 16, 16, dtype=torch.long)
+    out_img, out_tgt = aug(img, tgt)
+    assert out_img.shape == img.shape
+    assert out_tgt is not None and out_tgt.shape == tgt.shape
+    assert (out_img == -5.0).any()
+    assert (out_tgt == 0).any()
+    assert (out_tgt == 1).any()
+
+
+def test_upkern_and_ema_and_warmup_cosine() -> None:
+    """Verify UpKern 3^3->5^3 weight upsampling, ModelEMA, and WarmupCosine schedule."""
+    src_conv = torch.nn.Conv3d(4, 4, kernel_size=3, groups=4)
+    dst_conv = torch.nn.Conv3d(4, 4, kernel_size=5, groups=4)
+    loaded, upsampled, skipped = upkern_load_state_dict(dst_conv, src_conv.state_dict())
+    assert "bias" in loaded and "weight" in upsampled and not skipped
+
+    model = LynxSeg3D(num_classes=4, channels=(8, 16, 24, 32), enc_blocks=(1, 1, 1), trunk_dilations=(1, 2))
+    opt = build_adamw_optimizer(model, lr=1e-3, weight_decay=1e-4)
+    assert len(opt.param_groups) == 2
+    assert opt.param_groups[0]["weight_decay"] == pytest.approx(1e-4)
+    assert opt.param_groups[1]["weight_decay"] == 0.0
+
+    clock = [0.0]
+    sched = WallClockWarmupCosineScheduler(
+        opt, budget_seconds=100.0, initial_lr=1e-3, min_lr=1e-5, warmup_steps=4, time_fn=lambda: clock[0]
+    )
+    sched.start()
+    lrs = [sched.step()[0] for _ in range(4)]
+    assert lrs[0] < lrs[1] < lrs[2] < lrs[3] == pytest.approx(1e-3)
+    clock[0] = 50.0
+    mid_lr = sched.step()[0]
+    assert 1e-5 < mid_lr < 1e-3
+
+    ema = ModelEMA(model, decay=0.999)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(1.0)
+    ema.update(model)
+    assert ema.num_updates == 1
+
+
+def test_lynxseg_training_pgps_and_export_roundtrip(tmp_path: Path) -> None:
+    """Run a 3-step tiny PGPS LynxSeg training loop + package export + load_package round-trip."""
+    data_root = tmp_path / "data"
+    for idx in range(3):
+        cdir = data_root / f"s000{idx}"
+        cdir.mkdir(parents=True)
+        img = np.random.default_rng(idx).uniform(-200.0, 200.0, size=(24, 24, 24)).astype(np.float32)
+        lbl = np.zeros((24, 24, 24), dtype=np.int16)
+        lbl[6:18, 6:18, 6:18] = (idx % 3) + 1
+        np.save(cdir / "ct.npy", img)
+        np.save(cdir / "label.npy", lbl)
+
+    out_dir = tmp_path / "run_lynx"
+    cfg = TrainConfig(
+        data_root=str(data_root),
+        output_dir=str(out_dir),
+        task="abdomen14",
+        model_arch="lynxseg_nano",
+        loss_name="lynxseg",
+        optimizer_name="adamw",
+        scheduler_name="cosine",
+        budget_seconds=120.0,
+        max_steps=3,
+        batch_size=1,
+        patch_size=(24, 24, 24),
+        phase1_patch_size=(16, 16, 16),
+        phase1_batch_size=1,
+        phase1_fraction=0.5,
+        initial_lr=1e-3,
+        warmup_steps=2,
+        ema_decay=0.99,
+        eval_interval_steps=2,
+        val_steps=1,
+        val_holdout=1,
+        use_amp=False,
+        device="cpu",
+        log_interval=1,
+    )
+    summary = run_training(cfg)
+    assert summary["steps"] == 3
+    ckpt_path = Path(summary["final_checkpoint"])
+    assert ckpt_path.is_file()
+
+    pkg_dir = tmp_path / "pkg_lynx"
+    export_package(checkpoint_path=ckpt_path, output_dir=pkg_dir, validate=True)
+    loaded = load_package(pkg_dir, device="cpu")
+    assert isinstance(loaded.model, LynxSeg3D)
+    assert loaded.metadata.architecture["arch_type"] == "lynxseg"
+    assert loaded.metadata.architecture["preset"] == "nano"

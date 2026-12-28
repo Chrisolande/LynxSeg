@@ -8,9 +8,36 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from fennecseg.inference import InferenceConfig, predict_array, predict_volume
+from fennecseg.inference import (
+    InferenceConfig,
+    predict_array,
+    predict_volume,
+    streaming_feature_ring_inference,
+    supports_feature_ring_streaming,
+)
 from fennecseg.io_utils import VolumeData, VolumeGeometry, read_volume, save_segmentation
-from fennecseg.losses import DiceCELoss, PresentClassSoftDiceLoss
+from fennecseg.losses import (
+    DEFAULT_DS_WEIGHTS,
+    DEFAULT_TUBULAR_CLASSES_BY_TASK,
+    AsymmetricUnifiedFocalLoss,
+    CWDLoss3D,
+    DiceCELoss,
+    LynxSegCompositeLoss,
+    PresentClassSoftDiceLoss,
+    SoftClDice3DLoss,
+)
+from fennecseg.lynxseg import (
+    GRN3D,
+    LYNXSEG_PRESETS,
+    DilatedTrunkBlock3D,
+    LynxSeg3D,
+    LynxSegOutputs,
+    MedNeXtV2Block3D,
+    ResDownBlock3D,
+    ResUpBlock3D,
+    build_lynxseg,
+    upkern_load_state_dict,
+)
 from fennecseg.model import (
     DEFAULT_BLOCKS_PER_STAGE,
     DEFAULT_CHANNELS,
@@ -177,21 +204,36 @@ __all__ = [
     "CONFIG_FILENAME",
     "DEFAULT_BLOCKS_PER_STAGE",
     "DEFAULT_CHANNELS",
+    "DEFAULT_DS_WEIGHTS",
     "DEFAULT_HF_REPO_ID",
     "DEFAULT_MIN_VOLUME_MM3_BY_TASK",
     "DEFAULT_MODEL_VERSIONS",
     "DEFAULT_STRIDES",
+    "DEFAULT_TUBULAR_CLASSES_BY_TASK",
+    "LYNXSEG_PRESETS",
     "MODEL_FILENAME",
+    "AsymmetricUnifiedFocalLoss",
     "BasicResidualBlock3D",
+    "CWDLoss3D",
     "DecoderStage3D",
     "DiceCELoss",
+    "DilatedTrunkBlock3D",
+    "GRN3D",
     "InferenceConfig",
     "LoadedModel",
+    "LynxSeg3D",
+    "LynxSegCompositeLoss",
+    "LynxSegOutputs",
+    "MedNeXtV2Block3D",
     "ModelMetadata",
     "PresentClassSoftDiceLoss",
+    "ResDownBlock3D",
+    "ResUpBlock3D",
     "ResidualEncoderUNet3D",
+    "SoftClDice3DLoss",
     "VolumeData",
     "VolumeGeometry",
+    "build_lynxseg",
     "compute_min_voxels",
     "count_parameters",
     "filter_small_components",
@@ -209,4 +251,7 @@ __all__ = [
     "resolve_device",
     "resolve_package_dir",
     "save_segmentation",
+    "streaming_feature_ring_inference",
+    "supports_feature_ring_streaming",
+    "upkern_load_state_dict",
 ]

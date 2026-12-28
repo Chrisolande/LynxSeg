@@ -67,6 +67,8 @@ def cmd_run(
     num_processes: Annotated[int, typer.Option("--num-processes", help="Number of GPUs for Accelerate DDP.")] = 2,
     pack_workers: Annotated[int, typer.Option("--pack-workers", help="CPU workers for .npy pre-packing.")] = 4,
     compile_model: Annotated[bool, typer.Option("--compile-model/--no-compile-model", help="Enable torch.compile during DDP training.")] = True,
+    channels_last_3d: Annotated[bool, typer.Option("--channels-last-3d/--no-channels-last-3d", help="Enable NDHWC Tensor Core memory format.")] = True,
+    warm_start: Annotated[str | None, typer.Option("--warm-start", help="Optional checkpoint path to warm-start with a fresh LR schedule.")] = None,
     auto_resume: Annotated[bool, typer.Option("--auto-resume/--no-auto-resume", help="Resume from HF latest.pt if present.")] = True,
     use_weak_organ_weights: Annotated[bool, typer.Option("--use-weak-organ-weights/--no-use-weak-organ-weights")] = False,
     loss_present_only: Annotated[bool, typer.Option("--loss-present-only/--no-loss-present-only")] = True,
@@ -159,6 +161,190 @@ def cmd_run(
         "--use-weak-organ-weights" if use_weak_organ_weights else "--no-use-weak-organ-weights",
         "--loss-present-only" if loss_present_only else "--no-loss-present-only",
         "--compile-model" if compile_model else "--no-compile-model",
+        "--channels-last-3d" if channels_last_3d else "--no-channels-last-3d",
+    ]
+    if stats_path.is_file():
+        cmd.extend(["--stats-path", str(stats_path)])
+    if wandb_entity:
+        cmd.extend(["--wandb-entity", wandb_entity])
+    if wandb_run_name:
+        cmd.extend(["--wandb-run-name", wandb_run_name])
+    if warm_start:
+        cmd.extend(["--warm-start", str(warm_start)])
+    elif resume_ckpt is not None:
+        cmd.extend(["--resume", str(resume_ckpt)])
+    if max_steps is not None:
+        cmd.extend(["--max-steps", str(max_steps)])
+
+    tmp_dir = output_dir.parent / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env.pop("WANDB_SERVICE", None)
+    env.setdefault("NCCL_IB_DISABLE", "1")
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    env.setdefault("OMP_NUM_THREADS", "2")
+    env.setdefault("TMPDIR", str(tmp_dir))
+    env.setdefault("WANDB_DIR", str(output_dir / "wandb"))
+    env.setdefault("HF_HOME", str(output_dir.parent / "hf_cache"))
+
+    print("[launch]", " ".join(cmd), flush=True)
+    result = subprocess.run(cmd, env=env, check=False)
+    if result.returncode != 0:
+        raise typer.Exit(code=result.returncode)
+
+
+@app.command("lynxseg")
+def cmd_lynxseg(
+    task: Annotated[str, typer.Option("--task", help="Task name (abdomen14, spine26, thorax7).")] = "abdomen14",
+    preset: Annotated[str, typer.Option("--preset", help="LynxSeg3D preset: base_d (10.1M), base (6.8M), nano (1.7M).")] = "base_d",
+    dest_root: Annotated[Path, typer.Option("--dest-root", help="Root dir in /tmp for TotalSegmentator v3.")] = Path("/tmp/totalseg_v3"),
+    output_dir: Annotated[Path, typer.Option("--output-dir", help="Checkpoint and log output directory.")] = Path("/kaggle/working/runs/lynxseg_abdomen14"),
+    budget_hours: Annotated[float, typer.Option("--budget-hours", help="Total 1-session PGPS wall-clock budget in hours.")] = 9.5,
+    session_hours: Annotated[float, typer.Option("--session-hours", help="Soft wall-clock stop limit for this Kaggle session.")] = 10.5,
+    phase1_patch_size: Annotated[int, typer.Option("--phase1-patch-size", help="PGPS Phase 1 isotropic patch size (96).")] = 96,
+    phase1_batch_size: Annotated[int, typer.Option("--phase1-batch-size", help="Per-GPU batch size in Phase 1.")] = 4,
+    phase1_fraction: Annotated[float, typer.Option("--phase1-fraction", help="Fraction of budget spent in Phase 1.")] = 0.6,
+    batch_size: Annotated[int, typer.Option("--batch-size", help="Per-GPU batch size in Phase 2 (128^3).")] = 2,
+    initial_lr: Annotated[float, typer.Option("--initial-lr", help="AdamW peak learning rate.")] = 1.5e-3,
+    weight_decay: Annotated[float, typer.Option("--weight-decay", help="AdamW weight decay.")] = 1e-4,
+    warmup_steps: Annotated[int, typer.Option("--warmup-steps", help="Linear LR warmup steps.")] = 500,
+    ema_decay: Annotated[float, typer.Option("--ema-decay", help="EMA decay (0.999).")] = 0.999,
+    patches_per_case: Annotated[int, typer.Option("--patches-per-case", help="Patches drawn per loaded scan.")] = 4,
+    num_workers: Annotated[int, typer.Option("--num-workers", help="DataLoader workers per rank.")] = 2,
+    cache_max_items: Annotated[int, typer.Option("--cache-max-items", help="Max cached mmap/coord handles per worker.")] = 64,
+    fov_trunc_prob: Annotated[float, typer.Option("--fov-trunc-prob", help="Random FOV truncation prob (trains presence head).")] = 0.15,
+    thick_slice_prob: Annotated[float, typer.Option("--thick-slice-prob", help="Random Z-axis thick-slice simulation prob.")] = 0.20,
+    log_interval: Annotated[int, typer.Option("--log-interval", help="Steps between train logs.")] = 25,
+    eval_interval_steps: Annotated[int, typer.Option("--eval-interval-steps", help="Steps between validation runs.")] = 250,
+    val_steps: Annotated[int, typer.Option("--val-steps", help="Validation batches per evaluation.")] = 10,
+    save_interval_minutes: Annotated[float, typer.Option("--save-interval-minutes", help="Minutes between HF checkpoint syncs.")] = 20.0,
+    hub_checkpoint_repo: Annotated[str, typer.Option("--hub-checkpoint-repo", help="Private HF Hub repo for LynxSeg checkpoints.")] = "ChrisOlande/lynxseg-ckpts",
+    wandb_project: Annotated[str, typer.Option("--wandb-project", help="W&B project name.")] = "lynxseg",
+    wandb_entity: Annotated[str | None, typer.Option("--wandb-entity", help="W&B entity.")] = None,
+    wandb_run_name: Annotated[str | None, typer.Option("--wandb-run-name", help="Optional W&B run name.")] = None,
+    num_processes: Annotated[int, typer.Option("--num-processes", help="Number of GPUs for Accelerate DDP.")] = 2,
+    pack_workers: Annotated[int, typer.Option("--pack-workers", help="CPU workers for .npy pre-packing.")] = 4,
+    compile_model: Annotated[bool, typer.Option("--compile-model/--no-compile-model", help="Enable torch.compile during DDP training.")] = True,
+    channels_last_3d: Annotated[bool, typer.Option("--channels-last-3d/--no-channels-last-3d", help="Enable NDHWC Tensor Core memory format.")] = True,
+    auto_resume: Annotated[bool, typer.Option("--auto-resume/--no-auto-resume", help="Resume from HF latest.pt if present.")] = True,
+    max_steps: Annotated[int | None, typer.Option("--max-steps", help="Optional hard step cap (e.g. 40 for a 2-min Kaggle T4x2 benchmark).")] = None,
+    skip_pull: Annotated[bool, typer.Option("--skip-pull", help="Skip dataset pull/pack step if already prepared.")] = False,
+) -> None:
+    """Run clean-room LynxSeg3D 1-session PGPS training on Kaggle T4x2."""
+    load_kaggle_secrets_if_available()
+    hf_ok = bool(os.environ.get("HF_TOKEN"))
+    wandb_ok = bool(os.environ.get("WANDB_API_KEY"))
+    print(f"[secrets] HF_TOKEN={'set' if hf_ok else 'MISSING'} WANDB_API_KEY={'set' if wandb_ok else 'MISSING'}", flush=True)
+
+    packed_dir = dest_root / f"packed_{task}"
+    raw_dir = dest_root / "raw"
+    if not skip_pull and not (packed_dir / "intensity_stats.json").is_file():
+        if raw_dir.is_dir() and any(raw_dir.iterdir()):
+            pack_task_to_npy(raw_dir, packed_dir, task, DEFAULT_TASKS_YAML, workers=pack_workers, delete_raw=True)
+        else:
+            cmd_pull(
+                dest_root=dest_root,
+                tasks=task,
+                config_path=DEFAULT_TASKS_YAML,
+                pack_task=task,
+                workers=pack_workers,
+                prefer_mirror=True,
+                keep_zip=False,
+                delete_raw_after_pack=True,
+                record_id=ZENODO_RECORD_ID,
+            )
+
+    data_root = packed_dir if (packed_dir / "intensity_stats.json").is_file() else raw_dir
+    stats_path = output_dir / "intensity_stats.json"
+    if not stats_path.is_file():
+        packed_stats = packed_dir / "intensity_stats.json"
+        if packed_stats.is_file():
+            stats_path = packed_stats
+        else:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            task_spec = load_task_spec(DEFAULT_TASKS_YAML, task)
+            train_cases = discover_totalseg_cases(data_root, split="train")
+            compute_intensity_stats(train_cases, task_spec, max_cases=None, save_path=stats_path)
+
+    resume_ckpt: Path | None = None
+    if auto_resume and hub_checkpoint_repo and hf_ok:
+        resume_ckpt = try_download_hf_resume(hub_checkpoint_repo, task, output_dir)
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "accelerate.commands.launch",
+        f"--num_processes={num_processes}",
+        "--mixed_precision=fp16",
+        "-m",
+        "training.train",
+        "--data-root",
+        str(data_root),
+        "--output-dir",
+        str(output_dir),
+        "--task",
+        task,
+        "--model-arch",
+        f"lynxseg_{preset}",
+        "--loss-name",
+        "lynxseg",
+        "--optimizer-name",
+        "adamw",
+        "--scheduler-name",
+        "cosine",
+        "--budget-hours",
+        str(budget_hours),
+        "--session-hours",
+        str(session_hours),
+        "--phase1-patch-size",
+        str(phase1_patch_size),
+        str(phase1_patch_size),
+        str(phase1_patch_size),
+        "--phase1-batch-size",
+        str(phase1_batch_size),
+        "--phase1-fraction",
+        str(phase1_fraction),
+        "--batch-size",
+        str(batch_size),
+        "--initial-lr",
+        str(initial_lr),
+        "--weight-decay",
+        str(weight_decay),
+        "--warmup-steps",
+        str(warmup_steps),
+        "--ema-decay",
+        str(ema_decay),
+        "--grad-clip-norm",
+        "5.0",
+        "--spatial-prob",
+        "0.4",
+        "--rotation-deg",
+        "20.0",
+        "--fov-trunc-prob",
+        str(fov_trunc_prob),
+        "--thick-slice-prob",
+        str(thick_slice_prob),
+        "--use-weak-organ-weights",
+        "--num-workers",
+        str(num_workers),
+        "--cache-max-items",
+        str(cache_max_items),
+        "--patches-per-case",
+        str(patches_per_case),
+        "--log-interval",
+        str(log_interval),
+        "--eval-interval-steps",
+        str(eval_interval_steps),
+        "--val-steps",
+        str(val_steps),
+        "--save-interval-minutes",
+        str(save_interval_minutes),
+        "--hub-checkpoint-repo",
+        hub_checkpoint_repo,
+        "--wandb-project",
+        wandb_project,
+        "--compile-model" if compile_model else "--no-compile-model",
+        "--channels-last-3d" if channels_last_3d else "--no-channels-last-3d",
     ]
     if stats_path.is_file():
         cmd.extend(["--stats-path", str(stats_path)])
