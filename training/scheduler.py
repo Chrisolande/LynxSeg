@@ -34,14 +34,21 @@ def build_optimizer(
     nesterov: bool = True,
     weight_decay: float = DEFAULT_WEIGHT_DECAY,
 ) -> torch.optim.SGD:
-    """Construct the FennecSeg SGD optimizer matching the paper recipe."""
-    return torch.optim.SGD(
-        model.parameters(),
-        lr=lr,
-        momentum=momentum,
-        nesterov=nesterov,
-        weight_decay=weight_decay,
-    )
+    """Construct the FennecSeg SGD optimizer matching the paper recipe (fused CUDA when available)."""
+    params = list(model.parameters())
+    use_fused = bool(params) and all(p.is_cuda for p in params)
+    kwargs: dict[str, Any] = {
+        "lr": lr,
+        "momentum": momentum,
+        "nesterov": nesterov,
+        "weight_decay": weight_decay,
+    }
+    if use_fused:
+        try:
+            return torch.optim.SGD(params, fused=True, **kwargs)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.optim.SGD(params, **kwargs)
 
 
 class WallClockPolyScheduler(LRScheduler):

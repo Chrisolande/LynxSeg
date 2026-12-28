@@ -46,8 +46,9 @@ def root_callback(
 
 @app.command("predict")
 def run_predict(
-    input_path: Annotated[Path, typer.Option("-i", "--input", help="Input CT file or DICOM directory.")],
-    output_path: Annotated[Path, typer.Option("-o", "--output", help="Output segmentation file or directory.")],
+    input_pos: Annotated[Path | None, typer.Argument(help="Input CT file or DICOM directory (positional).")] = None,
+    input_opt: Annotated[Path | None, typer.Option("-i", "--input", help="Input CT file or DICOM directory (flag alias).")] = None,
+    output_path: Annotated[Path, typer.Option("-o", "--output", help="Output segmentation file or directory.")] = Path("segmentation.nii.gz"),
     model: Annotated[str, typer.Option("-m", "--model", help="Model spec or local package directory.")] = "abdomen14",
     device: Annotated[str, typer.Option("--device", help="Inference device: auto, cuda, cuda:0, or cpu.")] = "auto",
     window_size: Annotated[list[int] | None, typer.Option("--window-size", help="Override window size (1 or 3 ints).")] = None,
@@ -65,6 +66,9 @@ def run_predict(
     quiet: Annotated[bool, typer.Option("-q", "--quiet", help="Suppress informational output.")] = False,
 ) -> None:
     """Run CT segmentation on a NIfTI, DICOM series directory, NRRD, or MHA file."""
+    input_path = input_pos if input_pos is not None else input_opt
+    if input_path is None:
+        raise typer.BadParameter("Provide an input CT path either positionally or via -i/--input.")
     t_start = time.perf_counter()
     loaded = load(model, device=device, cache_dir=cache_dir, repo_id=repo_id, local_files_only=local_files_only)
     overrides: dict[str, object] = {}

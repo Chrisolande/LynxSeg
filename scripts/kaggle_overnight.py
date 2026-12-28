@@ -11,7 +11,7 @@ from typing import Annotated
 
 import typer
 
-from scripts.pull_totalseg_v3 import ZENODO_RECORD_ID, cmd_pull
+from scripts.pull_totalseg_v3 import ZENODO_RECORD_ID, cmd_pull, pack_task_to_npy
 from training.dataset import compute_intensity_stats, discover_totalseg_cases, load_task_spec
 from training.train import DEFAULT_TASKS_YAML, load_kaggle_secrets_if_available
 
@@ -54,8 +54,8 @@ def cmd_run(
     batch_size: Annotated[int, typer.Option("--batch-size", help="Per-GPU batch size.")] = 2,
     initial_lr: Annotated[float, typer.Option("--initial-lr", help="Initial SGD learning rate.")] = 0.014,
     num_workers: Annotated[int, typer.Option("--num-workers", help="DataLoader workers per rank.")] = 2,
-    cache_max_items: Annotated[int, typer.Option("--cache-max-items", help="Max cached volumes per worker.")] = 16,
-    patches_per_case: Annotated[int, typer.Option("--patches-per-case", help="Consecutive patches sampled per loaded scan.")] = 16,
+    cache_max_items: Annotated[int, typer.Option("--cache-max-items", help="Max cached mmap/coord handles per worker.")] = 64,
+    patches_per_case: Annotated[int, typer.Option("--patches-per-case", help="Samples per case per epoch (1 = i.i.d. shuffled scans).")] = 1,
     log_interval: Annotated[int, typer.Option("--log-interval", help="Steps between train logs.")] = 25,
     eval_interval_steps: Annotated[int, typer.Option("--eval-interval-steps", help="Steps between validation runs.")] = 250,
     val_steps: Annotated[int, typer.Option("--val-steps", help="Validation batches per evaluation.")] = 10,
@@ -65,7 +65,8 @@ def cmd_run(
     wandb_entity: Annotated[str | None, typer.Option("--wandb-entity", help="W&B entity (None = API key default entity).")] = None,
     wandb_run_name: Annotated[str | None, typer.Option("--wandb-run-name", help="Optional W&B run name.")] = None,
     num_processes: Annotated[int, typer.Option("--num-processes", help="Number of GPUs for Accelerate DDP.")] = 2,
-    pack_workers: Annotated[int, typer.Option("--pack-workers", help="CPU workers for .npy pre-packing.")] = 2,
+    pack_workers: Annotated[int, typer.Option("--pack-workers", help="CPU workers for .npy pre-packing.")] = 4,
+    compile_model: Annotated[bool, typer.Option("--compile-model/--no-compile-model", help="Enable torch.compile during DDP training.")] = True,
     auto_resume: Annotated[bool, typer.Option("--auto-resume/--no-auto-resume", help="Resume from HF latest.pt if present.")] = True,
     use_weak_organ_weights: Annotated[bool, typer.Option("--use-weak-organ-weights/--no-use-weak-organ-weights")] = False,
     loss_present_only: Annotated[bool, typer.Option("--loss-present-only/--no-loss-present-only")] = True,
@@ -80,17 +81,22 @@ def cmd_run(
 
     packed_dir = dest_root / f"packed_{task}"
     raw_dir = dest_root / "raw"
-    if not skip_pull and not raw_dir.is_dir() and not packed_dir.is_dir():
-        cmd_pull(
-            dest_root=dest_root,
-            tasks=task,
-            config_path=DEFAULT_TASKS_YAML,
-            pack_task=None,
-            workers=pack_workers,
-            prefer_mirror=True,
-            keep_zip=False,
-            record_id=ZENODO_RECORD_ID,
-        )
+    if not skip_pull and not (packed_dir / "intensity_stats.json").is_file():
+        if raw_dir.is_dir() and any(raw_dir.iterdir()):
+            print(f"[pack] Found existing raw dataset at {raw_dir}; packing directly to {packed_dir}", flush=True)
+            pack_task_to_npy(raw_dir, packed_dir, task, DEFAULT_TASKS_YAML, workers=pack_workers, delete_raw=True)
+        else:
+            cmd_pull(
+                dest_root=dest_root,
+                tasks=task,
+                config_path=DEFAULT_TASKS_YAML,
+                pack_task=task,
+                workers=pack_workers,
+                prefer_mirror=True,
+                keep_zip=False,
+                delete_raw_after_pack=True,
+                record_id=ZENODO_RECORD_ID,
+            )
 
     data_root = packed_dir if (packed_dir / "intensity_stats.json").is_file() else raw_dir
     stats_path = output_dir / "intensity_stats.json"
@@ -100,10 +106,10 @@ def cmd_run(
             stats_path = packed_stats
         else:
             output_dir.mkdir(parents=True, exist_ok=True)
-            print(f"[stats] Computing foreground intensity stats on train split -> {stats_path}", flush=True)
+            print(f"[stats] Computing foreground intensity stats on full train split -> {stats_path}", flush=True)
             task_spec = load_task_spec(DEFAULT_TASKS_YAML, task)
             train_cases = discover_totalseg_cases(data_root, split="train")
-            compute_intensity_stats(train_cases, task_spec, max_cases=300, save_path=stats_path)
+            compute_intensity_stats(train_cases, task_spec, max_cases=None, save_path=stats_path)
             print(f"[stats] Saved {stats_path}", flush=True)
 
     resume_ckpt: Path | None = None
@@ -152,6 +158,7 @@ def cmd_run(
         wandb_project,
         "--use-weak-organ-weights" if use_weak_organ_weights else "--no-use-weak-organ-weights",
         "--loss-present-only" if loss_present_only else "--no-loss-present-only",
+        "--compile-model" if compile_model else "--no-compile-model",
     ]
     if stats_path.is_file():
         cmd.extend(["--stats-path", str(stats_path)])

@@ -53,8 +53,15 @@ def resolve_intensity_stats(
     ckpt_meta: Mapping[str, Any],
     stats_json: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Resolve clip bounds, mean, and std from JSON override, checkpoint, or task spec."""
-    stats: dict[str, Any] = {"clip_bounds": list(task_spec.clip_bounds), "mean": task_spec.mean, "std": task_spec.std}
+    """Resolve real clip bounds, mean, and std from JSON override, checkpoint, or task spec (no placeholders)."""
+    stats: dict[str, Any] = {}
+    if task_spec.clip_bounds is not None:
+        stats["clip_bounds"] = list(task_spec.clip_bounds)
+    if task_spec.mean is not None:
+        stats["mean"] = float(task_spec.mean)
+    if task_spec.std is not None:
+        stats["std"] = float(task_spec.std)
+
     sources: list[Mapping[str, Any]] = []
     if isinstance(ckpt_meta.get("intensity_stats"), Mapping):
         sources.append(ckpt_meta["intensity_stats"])
@@ -65,13 +72,19 @@ def resolve_intensity_stats(
         sources.append(json.loads(stats_path.read_text(encoding="utf-8")))
 
     for src in sources:
-        if "clip_bounds" in src:
+        if src.get("clip_bounds") is not None:
             stats["clip_bounds"] = [float(src["clip_bounds"][0]), float(src["clip_bounds"][1])]
-        if "mean" in src:
+        if src.get("mean") is not None:
             stats["mean"] = float(src["mean"])
-        if "std" in src:
+        if src.get("std") is not None:
             stats["std"] = float(src["std"])
 
+    missing = [k for k in ("clip_bounds", "mean", "std") if k not in stats]
+    if missing:
+        raise ValueError(
+            f"Missing real intensity statistics ({', '.join(missing)}) for task '{task_spec.name}'. "
+            "Pass --stats-json or export from a training checkpoint containing intensity_stats."
+        )
     if float(stats["std"]) <= 0.0:
         raise ValueError(f"Intensity std must be positive, got {stats['std']}")
     return stats

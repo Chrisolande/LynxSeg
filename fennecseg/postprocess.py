@@ -40,19 +40,35 @@ def filter_small_components(
         raise ValueError(f"Expected a 3D label map, got shape {label_map.shape}.")
     out = label_map if in_place else np.array(label_map, copy=True)
     min_voxels = compute_min_voxels(min_volume_mm3, spacing)
-    if min_voxels <= 0.0:
+    if min_voxels <= 0.0 or out.size == 0:
         return out
 
-    threshold = math.ceil(min_voxels)
-    if num_classes is not None and out.size > 0 and int(out.max()) >= int(num_classes):
-        keep_extra = out >= int(num_classes)
-        saved_extra = out[keep_extra].copy()
-        out[keep_extra] = 0
-        out = cc3d.dust(out, threshold=threshold, connectivity=26, in_place=True)
-        out[keep_extra] = saved_extra
-        return out
+    # Guard against floating-point representation noise (e.g. 100.00000000001 -> 101).
+    threshold = max(1, math.ceil(min_voxels - 1e-9))
 
-    return cc3d.dust(out, threshold=threshold, connectivity=26, in_place=in_place)
+    # Crop cc3d.dust to tight nonzero bounding box to skip empty air on clinical grids.
+    nz_z = np.flatnonzero(out.any(axis=(1, 2)))
+    if nz_z.size == 0:
+        return out
+    z0, z1 = int(nz_z[0]), int(nz_z[-1]) + 1
+    sub_z = out[z0:z1]
+    nz_y = np.flatnonzero(sub_z.any(axis=(0, 2)))
+    nz_x = np.flatnonzero(sub_z.any(axis=(0, 1)))
+    y0, y1 = int(nz_y[0]), int(nz_y[-1]) + 1
+    x0, x1 = int(nz_x[0]), int(nz_x[-1]) + 1
+    crop = np.ascontiguousarray(out[z0:z1, y0:y1, x0:x1])
+
+    if num_classes is not None and int(crop.max()) >= int(num_classes):
+        keep_extra = crop >= int(num_classes)
+        saved_extra = crop[keep_extra].copy()
+        crop[keep_extra] = 0
+        crop = cc3d.dust(crop, threshold=threshold, connectivity=26, in_place=True)
+        crop[keep_extra] = saved_extra
+    else:
+        crop = cc3d.dust(crop, threshold=threshold, connectivity=26, in_place=True)
+
+    out[z0:z1, y0:y1, x0:x1] = crop
+    return out
 
 
 def keep_largest_component(

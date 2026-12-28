@@ -187,6 +187,30 @@ def test_warm_start_skips_seg_head(tmp_path: Path) -> None:
     assert torch.equal(dst_model.stem[0].weight, src_model.stem[0].weight)
 
 
+def test_warm_start_same_task_keeps_seg_head(tmp_path: Path) -> None:
+    src_model = ResidualEncoderUNet3D(in_channels=1, num_classes=15)
+    dst_model = ResidualEncoderUNet3D(in_channels=1, num_classes=15)
+
+    ckpt_path = tmp_path / "abdomen14_run1.pt"
+    torch.save({"model_state_dict": src_model.state_dict(), "task": "abdomen14"}, ckpt_path)
+
+    loaded, skipped = load_warm_start_weights(dst_model, ckpt_path, target_task="abdomen14")
+    assert any(k.startswith("seg_head.") for k in loaded)
+    assert len(skipped) == 0
+    assert torch.equal(dst_model.seg_head.weight, src_model.seg_head.weight)
+
+
+def test_dice_ce_ignore_index_minus_100() -> None:
+    criterion = DiceCELoss(ce_weight=1.0, dice_weight=1.0, present_only=True, ignore_index=-100)
+    logits = torch.randn(2, 4, 8, 8, 8, requires_grad=True)
+    target = torch.randint(0, 4, (2, 8, 8, 8))
+    target[0, 0:2, :, :] = -100
+    total, ce, dice = criterion.forward_with_components(logits, target)
+    assert torch.isfinite(total) and torch.isfinite(ce) and torch.isfinite(dice)
+    total.backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
 # ---------------------------------------------------------------------------
 # 2. Loss function tests
 # ---------------------------------------------------------------------------
@@ -297,7 +321,7 @@ def test_slabwise_resampling_matches_full_volume() -> None:
     ).numpy()
 
     agreement = compute_voxel_agreement(slab_pred, expected)
-    assert agreement >= 0.999, f"Slab vs full resample agreement too low: {agreement}"
+    assert agreement >= 0.9999, f"Slab vs full resample agreement too low: {agreement}"
 
 
 def test_argmax_cropped_and_sliding_window() -> None:
@@ -542,19 +566,69 @@ def test_dataset_task_spec_and_patch_sampler(tmp_path: Path) -> None:
     np.save(case_dir / "label.npy", lbl)
     record = CaseRecord(case_id="case_001", image_path=case_dir / "ct.npy", label_path=case_dir / "label.npy")
 
-    ds = TotalSegmentatorDataset([record], spec, patch_size=(16, 16, 16), fg_prob=1.0, cache_in_memory=True)
+    # Verify omitting intensity stats raises instead of silently falling back to placeholders.
+    with pytest.raises(ValueError, match="Intensity statistics"):
+        TotalSegmentatorDataset([record], spec, patch_size=(16, 16, 16), fg_prob=1.0)
+
+    ds = TotalSegmentatorDataset(
+        [record], spec, patch_size=(16, 16, 16), fg_prob=1.0,
+        clip_bounds=(-1000.0, 500.0), mean=40.0, std=80.0, cache_in_memory=True,
+    )
     img_p, lbl_p = ds[0]
     assert img_p.shape == (1, 16, 16, 16)
     assert lbl_p.shape == (16, 16, 16)
     assert int((lbl_p == 3).sum().item()) > 0
 
     # Verify 50/50 split works cleanly with fg_prob=0.5 even when only 1 of 14 classes is present.
-    ds_half = TotalSegmentatorDataset([record], spec, patch_size=(16, 16, 16), fg_prob=0.5, cache_in_memory=True)
+    ds_half = TotalSegmentatorDataset(
+        [record], spec, patch_size=(16, 16, 16), fg_prob=0.5,
+        clip_bounds=(-1000.0, 500.0), mean=40.0, std=80.0, cache_in_memory=True,
+    )
     img_h, lbl_h = ds_half[0]
     assert img_h.shape == (1, 16, 16, 16) and lbl_h.shape == (16, 16, 16)
 
+    # Verify short-axis padding fills normalized air (clip_low - mean)/std, NOT 0.0 (soft tissue).
+    short_dir = tmp_path / "case_short"
+    short_dir.mkdir()
+    np.save(short_dir / "ct.npy", np.full((8, 20, 20), 50.0, dtype=np.float32))
+    short_lbl = np.zeros((8, 20, 20), dtype=np.uint8)
+    short_lbl[2:6, 5:15, 5:15] = 1
+    np.save(short_dir / "label.npy", short_lbl)
+    np.savez(short_dir / "fg_coords.npz", c1=np.array([[4, 10, 10]], dtype=np.int16))
+    short_rec = CaseRecord(
+        case_id="case_short",
+        image_path=short_dir / "ct.npy",
+        label_path=short_dir / "label.npy",
+        coords_path=short_dir / "fg_coords.npz",
+    )
+    ds_short = TotalSegmentatorDataset(
+        [short_rec],
+        spec,
+        patch_size=(16, 16, 16),
+        fg_prob=1.0,
+        clip_bounds=(-1000.0, 500.0),
+        mean=50.0,
+        std=100.0,
+    )
+    img_s, _ = ds_short[0]
+    expected_air = (-1000.0 - 50.0) / 100.0
+    assert float(img_s[0, 0, 0, 0].item()) == pytest.approx(expected_air, abs=1e-5)
+    assert float(img_s[0, 8, 8, 8].item()) == pytest.approx(0.0, abs=1e-5)
+
+    # Verify patches_per_case > 1 interleaves distinct cases rather than repeating case 0.
+    ds_multi = TotalSegmentatorDataset(
+        [record, short_rec], spec, patch_size=(16, 16, 16), patches_per_case=4,
+        clip_bounds=(-1000.0, 500.0), mean=40.0, std=80.0,
+    )
+    assert len(ds_multi) == 8
+    assert ds_multi.cases[0 % len(ds_multi.cases)].case_id == "case_001"
+    assert ds_multi.cases[1 % len(ds_multi.cases)].case_id == "case_short"
+
 
 def test_cli_list_models_and_tables(capsys: pytest.CaptureFixture[str]) -> None:
+    from fennecseg.registry import DEFAULT_HF_REPO_ID
+
+    assert DEFAULT_HF_REPO_ID == "amine0110/fennecseg"
     assert cli_main(["list-models", "--json"]) == 0
     captured = capsys.readouterr()
     data = json.loads(captured.out)
@@ -653,6 +727,28 @@ def test_kaggle_runner_keepalive_and_pull_selective(tmp_path: Path) -> None:
     assert (out / "s0001" / "ct.nii.gz").is_file()
     assert (out / "s0001" / "segmentations" / "spleen.nii.gz").is_file()
     assert not (out / "s0001" / "segmentations" / "heart.nii.gz").exists()
+
+    # Verify streaming zip -> .npy packing (zero raw/ extraction).
+    import nibabel as nib
+
+    from scripts.pull_totalseg_v3 import pack_zip_streaming
+
+    nifti_zip = tmp_path / "nifti_stream.zip"
+    ct_arr = np.full((12, 12, 12), -100, dtype=np.int16)
+    ct_arr[4:8, 4:8, 4:8] = 80
+    mask_arr = np.zeros((12, 12, 12), dtype=np.uint8)
+    mask_arr[4:8, 4:8, 4:8] = 1
+    with zipfile.ZipFile(nifti_zip, "w") as zf:
+        zf.writestr("Totalseg/meta.csv", "image_id;split\ns0001;train\n")
+        zf.writestr("Totalseg/s0001/ct.nii.gz", nib.Nifti1Image(ct_arr, np.eye(4)).to_bytes())
+        zf.writestr("Totalseg/s0001/segmentations/spleen.nii.gz", nib.Nifti1Image(mask_arr, np.eye(4)).to_bytes())
+
+    packed_stream = tmp_path / "packed_stream"
+    stats_file = pack_zip_streaming(nifti_zip, packed_stream, "abdomen14", TASKS_YAML, workers=1, val_holdout=0)
+    assert stats_file.is_file()
+    assert (packed_stream / "s0001" / "ct.npy").is_file()
+    assert (packed_stream / "s0001" / "label.npy").is_file()
+    assert (packed_stream / "s0001" / "fg_coords.npz").is_file()
 
     # Verify UTF-8 BOM in TotalSegmentator v3 meta.csv is stripped properly.
     meta_bom = tmp_path / "meta_bom.csv"

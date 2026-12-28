@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -7,6 +8,11 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 import SimpleITK as sitk
+
+try:
+    from isal import igzip as FAST_GZIP
+except ImportError:
+    FAST_GZIP = None
 
 PathLike = str | Path
 
@@ -110,6 +116,13 @@ def compute_ras_affine(
     return np.asarray(affine_ras, dtype=np.float64) @ nib.orientations.inv_ornt_aff(ornt_to_ras, shape_xyz)
 
 
+IDENTITY_ORNT = np.array([[0.0, 1.0], [1.0, 1.0], [2.0, 1.0]], dtype=np.float64)
+
+
+def is_identity_ornt(ornt: np.ndarray) -> bool:
+    return bool(np.array_equal(ornt, IDENTITY_ORNT))
+
+
 def reorient_to_ras(
     data_xyz: np.ndarray,
     affine_ras: np.ndarray,
@@ -128,11 +141,14 @@ def reorient_to_ras(
     affine_ras = np.asarray(affine_ras, dtype=np.float64)
     orig_shape_xyz = (int(arr_xyz.shape[0]), int(arr_xyz.shape[1]), int(arr_xyz.shape[2]))
     ornt_to_ras, ornt_from_ras = compute_ornt_transforms(affine_ras)
-    ras_xyz = nib.orientations.apply_orientation(arr_xyz, ornt_to_ras)
-    ras_affine = compute_ras_affine(affine_ras, orig_shape_xyz, ornt_to_ras)
+    ras_xyz = arr_xyz if is_identity_ornt(ornt_to_ras) else nib.orientations.apply_orientation(arr_xyz, ornt_to_ras)
+    ras_affine = affine_ras.copy() if is_identity_ornt(ornt_to_ras) else compute_ras_affine(affine_ras, orig_shape_xyz, ornt_to_ras)
 
-    ras_zyx = np.ascontiguousarray(np.transpose(ras_xyz, (2, 1, 0)))
-    if dtype is not None:
+    # Fortran-contiguous (X, Y, Z) transposed to (Z, Y, X) is already C-contiguous (zero copy).
+    ras_zyx = np.transpose(ras_xyz, (2, 1, 0))
+    if not ras_zyx.flags.c_contiguous:
+        ras_zyx = np.ascontiguousarray(ras_zyx)
+    if dtype is not None and ras_zyx.dtype != np.dtype(dtype):
         ras_zyx = ras_zyx.astype(dtype, copy=False)
 
     geometry = VolumeGeometry(
@@ -153,17 +169,27 @@ def reorient_to_ras(
     return VolumeData(array=ras_zyx, geometry=geometry)
 
 
-def reorient_from_ras(ras_zyx: np.ndarray, geometry: VolumeGeometry) -> np.ndarray:
-    """Restore a canonical RAS (Z, Y, X) array back to the original (Z, Y, X) grid."""
+def reorient_from_ras_to_xyz(ras_zyx: np.ndarray, geometry: VolumeGeometry) -> np.ndarray:
+    """Restore a canonical RAS (Z, Y, X) array directly to original (X, Y, Z) order."""
     arr_zyx = np.asarray(ras_zyx)
     if arr_zyx.shape != geometry.ras_shape_zyx:
         raise ValueError(
             f"Shape mismatch in reorient_from_ras: expected {geometry.ras_shape_zyx}, got {arr_zyx.shape}"
         )
-    orig_xyz = nib.orientations.apply_orientation(np.transpose(arr_zyx, (2, 1, 0)), geometry.ornt_from_ras)
-    orig_zyx = np.ascontiguousarray(np.transpose(orig_xyz, (2, 1, 0)))
-    if orig_zyx.shape != geometry.orig_shape_zyx:
-        raise ValueError(f"Restored shape mismatch: expected {geometry.orig_shape_zyx}, got {orig_zyx.shape}")
+    ras_xyz = np.transpose(arr_zyx, (2, 1, 0))
+    orig_xyz = ras_xyz if is_identity_ornt(geometry.ornt_from_ras) else nib.orientations.apply_orientation(ras_xyz, geometry.ornt_from_ras)
+    expected_xyz = (geometry.orig_shape_zyx[2], geometry.orig_shape_zyx[1], geometry.orig_shape_zyx[0])
+    if orig_xyz.shape != expected_xyz:
+        raise ValueError(f"Restored shape mismatch: expected {expected_xyz}, got {orig_xyz.shape}")
+    return orig_xyz
+
+
+def reorient_from_ras(ras_zyx: np.ndarray, geometry: VolumeGeometry) -> np.ndarray:
+    """Restore a canonical RAS (Z, Y, X) array back to the original (Z, Y, X) grid."""
+    orig_xyz = reorient_from_ras_to_xyz(ras_zyx, geometry)
+    orig_zyx = np.transpose(orig_xyz, (2, 1, 0))
+    if not orig_zyx.flags.c_contiguous:
+        orig_zyx = np.ascontiguousarray(orig_zyx)
     return orig_zyx
 
 
@@ -184,8 +210,21 @@ def select_largest_dicom_series(dicom_dir: Path) -> tuple[str, list[str]]:
 
 def read_nifti(path: Path) -> VolumeData:
     img = nib.load(str(path))
+    dataobj = img.dataobj
+    slope = getattr(dataobj, "slope", 1.0)
+    inter = getattr(dataobj, "inter", 0.0)
+    no_scaling = (slope is None or slope == 1.0) and (inter is None or inter == 0.0)
+    if no_scaling and hasattr(dataobj, "get_unscaled"):
+        raw = np.asarray(dataobj.get_unscaled())
+        if raw.ndim == 4 and raw.shape[-1] == 1:
+            raw = raw[..., 0]
+        data_xyz = raw.astype(np.float32, copy=False)
+    else:
+        data_xyz = np.asarray(img.get_fdata(dtype=np.float32), dtype=np.float32)
+        if data_xyz.ndim == 4 and data_xyz.shape[-1] == 1:
+            data_xyz = data_xyz[..., 0]
     return reorient_to_ras(
-        data_xyz=np.asarray(img.get_fdata(dtype=np.float32), dtype=np.float32),
+        data_xyz=data_xyz,
         affine_ras=np.asarray(img.affine, dtype=np.float64),
         source_format="nifti",
         nifti_header=img.header.copy(),
@@ -248,7 +287,9 @@ def remap_labels(label_map: np.ndarray, ts_label_map: Mapping[int, int]) -> np.n
     lut = np.arange(lut_size, dtype=out_dtype)
     for k, v in ts_label_map.items():
         lut[int(k)] = int(v)
-    return lut[src.astype(np.int64, copy=False)]
+    # Index directly with integer arrays (uint8/uint16/int16/...) to avoid 8x int64 RAM spike.
+    idx = src if np.issubdtype(src.dtype, np.integer) else src.astype(np.int32, copy=False)
+    return lut[idx]
 
 
 def strip_known_suffix(path: Path) -> str:
@@ -265,15 +306,27 @@ def compact_int_dtype(arr: np.ndarray) -> np.ndarray:
     return arr
 
 
+def write_nifti_image(nimg: nib.Nifti1Image, out_path: Path, compresslevel: int = 1) -> Path:
+    """Save a NIfTI image using fast gzip level 1 (or python-isal) for .nii.gz files."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.name.lower().endswith(".nii.gz"):
+        opener = FAST_GZIP.open if FAST_GZIP is not None else gzip.open
+        with opener(out_path, "wb", compresslevel=compresslevel) as gz:
+            nimg.to_file_map({"image": nib.fileholders.FileHolder(fileobj=gz)})
+    else:
+        nib.save(nimg, str(out_path))
+    return out_path
+
+
 def save_nifti_orig_grid(data_orig_zyx: np.ndarray, geometry: VolumeGeometry, out_path: Path) -> Path:
-    data_xyz = np.ascontiguousarray(compact_int_dtype(np.transpose(data_orig_zyx, (2, 1, 0))))
+    data_xyz = compact_int_dtype(np.transpose(data_orig_zyx, (2, 1, 0)))
+    if not data_xyz.flags.f_contiguous:
+        data_xyz = np.asfortranarray(data_xyz)
     header = geometry.nifti_header.copy() if geometry.nifti_header is not None else nib.Nifti1Header()
     header.set_data_dtype(data_xyz.dtype)
     header["scl_slope"] = 1.0
     header["scl_inter"] = 0.0
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    nib.save(nib.Nifti1Image(data_xyz, geometry.orig_affine_ras, header=header), str(out_path))
-    return out_path
+    return write_nifti_image(nib.Nifti1Image(data_xyz, geometry.orig_affine_ras, header=header), out_path)
 
 
 def save_sitk_orig_grid(data_orig_zyx: np.ndarray, geometry: VolumeGeometry, out_path: Path) -> Path:

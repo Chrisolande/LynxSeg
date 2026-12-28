@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import concurrent.futures
+import gzip
 import html
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -16,14 +18,23 @@ import zipfile
 from pathlib import Path
 from typing import Annotated, Any
 
+import nibabel as nib
 import numpy as np
 import typer
 
+try:
+    from isal import igzip as FAST_GZIP
+except ImportError:
+    FAST_GZIP = None
+
+from fennecseg.io_utils import reorient_to_ras
 from training.dataset import (
+    DEFAULT_MAX_COORDS_PER_CLASS,
     DEFAULT_SPLIT_SEED,
     DEFAULT_VAL_HOLDOUT,
     TaskSpec,
     discover_totalseg_cases,
+    extract_class_coords,
     load_array_zyx,
     load_case_label,
     load_task_spec,
@@ -37,12 +48,22 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "configs" / "task
 app = typer.Typer(help="Pull and prepare TotalSegmentator v3.0.0 for FennecSeg training.")
 
 
-def fetch_zenodo_metadata(record_id: str = ZENODO_RECORD_ID) -> dict[str, Any]:
+def fetch_zenodo_metadata(record_id: str = ZENODO_RECORD_ID, retries: int = 5) -> dict[str, Any]:
     """Query Zenodo REST API for TotalSegmentator v3.0.0 archive size and mirror URLs."""
     url = f"https://zenodo.org/api/records/{record_id}"
     req = urllib.request.Request(url, headers={"User-Agent": "FennecSeg-DataPull/1.0"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    data = None
+    for attempt in range(1, retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except Exception as exc:
+            if attempt == retries:
+                raise
+            print(f"[zenodo] attempt {attempt}/{retries} failed ({exc}); retrying in {3 * attempt}s...", flush=True)
+            time.sleep(3 * attempt)
+    assert data is not None
 
     files = data.get("files") or []
     zip_entry = next((f for f in files if str(f.get("key", "")).endswith(".zip")), None)
@@ -226,15 +247,17 @@ def extract_zip_selective(
     return extract_dir
 
 
-def pack_single_case(args: tuple[str, str, str | None, str, dict[str, Any], bool, int, int]) -> tuple[str, np.ndarray | None]:
-    """Worker function: convert one NIfTI case into RAS float32 ct.npy + uint8 label.npy and sample fg voxels."""
-    case_id, image_path_str, seg_dir_str, out_case_dir_str, task_dict, collect_fg, max_voxels, seed = args
+def pack_single_case(args: tuple[str, str, str | None, str, dict[str, Any], bool, int, int, bool]) -> tuple[str, np.ndarray | None]:
+    """Worker function: convert one NIfTI case into compact RAS int16 ct.npy, uint8 label.npy, and fg_coords.npz."""
+    case_id, image_path_str, seg_dir_str, out_case_dir_str, task_dict, collect_fg, max_voxels, seed, delete_raw = args
     out_dir = Path(out_case_dir_str)
     ct_out = out_dir / "ct.npy"
     lbl_out = out_dir / "label.npy"
+    coords_out = out_dir / "fg_coords.npz"
     task_spec = TaskSpec.model_validate(task_dict)
+    rng = np.random.default_rng(seed)
 
-    if ct_out.is_file() and lbl_out.is_file():
+    if ct_out.is_file() and lbl_out.is_file() and coords_out.is_file():
         if not collect_fg:
             return case_id, None
         image = np.load(ct_out, mmap_mode="r")
@@ -251,19 +274,33 @@ def pack_single_case(args: tuple[str, str, str | None, str, dict[str, Any], bool
         image = load_array_zyx(record.image_path, dtype=np.float32)
         label = load_case_label(record, task_spec, image.shape).astype(np.uint8, copy=False)
         out_dir.mkdir(parents=True, exist_ok=True)
+
+        # Store CT as compact int16 (half disk/RAM/I/O) when values fit safely in int16 HU range.
+        if np.isfinite(image).all() and float(image.min()) >= -32768.0 and float(image.max()) <= 32767.0:
+            ct_to_save = np.rint(image).astype(np.int16)
+        else:
+            ct_to_save = image.astype(np.float32, copy=False)
+
+        coords_by_cls = extract_class_coords(
+            label, task_spec.num_classes, max_per_class=DEFAULT_MAX_COORDS_PER_CLASS, rng=rng
+        )
         tmp_ct = out_dir / "ct.tmp.npy"
         tmp_lbl = out_dir / "label.tmp.npy"
-        np.save(tmp_ct, image)
+        tmp_coords = out_dir / "fg_coords.tmp.npz"
+        np.save(tmp_ct, ct_to_save)
         np.save(tmp_lbl, label)
+        np.savez(tmp_coords, **{f"c{cid}": arr for cid, arr in coords_by_cls.items()})
         os.replace(tmp_ct, ct_out)
         os.replace(tmp_lbl, lbl_out)
+        os.replace(tmp_coords, coords_out)
         fg = image[label > 0] if collect_fg else None
-        del image, label
+        del image, label, ct_to_save
+        if delete_raw:
+            shutil.rmtree(record.image_path.parent, ignore_errors=True)
 
     if fg is None or fg.size == 0:
         return case_id, None
     if fg.size > max_voxels:
-        rng = np.random.default_rng(seed)
         fg = fg[rng.choice(fg.size, size=max_voxels, replace=False)]
     return case_id, fg.astype(np.float32, copy=False)
 
@@ -277,6 +314,7 @@ def pack_task_to_npy(
     val_holdout: int = DEFAULT_VAL_HOLDOUT,
     split_seed: int = DEFAULT_SPLIT_SEED,
     max_voxels_per_case: int = 100_000,
+    delete_raw: bool = False,
 ) -> Path:
     """Pack extracted NIfTI scans into fast uncompressed RAS .npy files and compute train intensity stats."""
     task_spec = load_task_spec(config_path, task_name)
@@ -299,6 +337,7 @@ def pack_task_to_npy(
             rec.case_id in train_ids,
             max_voxels_per_case,
             split_seed + idx,
+            delete_raw,
         )
         for idx, rec in enumerate(all_cases)
     ]
@@ -333,6 +372,204 @@ def pack_task_to_npy(
     return stats_path
 
 
+WORKER_ZIP_HANDLE: zipfile.ZipFile | None = None
+
+
+def init_zip_worker(zip_path_str: str) -> None:
+    """Keep a read-only ZipFile handle open per worker process to avoid repeated central-dir parsing."""
+    global WORKER_ZIP_HANDLE
+    WORKER_ZIP_HANDLE = zipfile.ZipFile(zip_path_str, "r")
+
+
+def decompress_nifti_bytes(raw_bytes: bytes, entry_name: str) -> nib.Nifti1Image:
+    """Decompress .nii.gz bytes using Intel ISA-L (when installed) or stdlib gzip, then parse NIfTI-1."""
+    _ = entry_name
+    if raw_bytes[:2] == b"\x1f\x8b":
+        decompressor = FAST_GZIP.decompress if FAST_GZIP is not None else gzip.decompress
+        nii_bytes = decompressor(raw_bytes)
+    else:
+        nii_bytes = raw_bytes
+    return nib.Nifti1Image.from_bytes(nii_bytes)
+
+
+def pack_zip_case(
+    args: tuple[str, str, list[tuple[int, str]], str, dict[str, Any], bool, int, int],
+) -> tuple[str, np.ndarray | None]:
+    """Stream one case directly from the open zip archive to int16 ct.npy + uint8 label.npy + fg_coords.npz."""
+    case_id, ct_entry, seg_entries, out_case_dir_str, task_dict, collect_fg, max_voxels, seed = args
+    assert WORKER_ZIP_HANDLE is not None
+    out_dir = Path(out_case_dir_str)
+    ct_out = out_dir / "ct.npy"
+    lbl_out = out_dir / "label.npy"
+    coords_out = out_dir / "fg_coords.npz"
+    task_spec = TaskSpec.model_validate(task_dict)
+    rng = np.random.default_rng(seed)
+
+    if ct_out.is_file() and lbl_out.is_file() and coords_out.is_file():
+        if not collect_fg:
+            return case_id, None
+        image = np.load(ct_out, mmap_mode="r")
+        label = np.load(lbl_out, mmap_mode="r")
+        fg = np.asarray(image[label > 0], dtype=np.float32)
+    else:
+        ct_img = decompress_nifti_bytes(WORKER_ZIP_HANDLE.read(ct_entry), ct_entry)
+        ct_raw = np.asarray(ct_img.dataobj)
+        if ct_raw.ndim == 4 and ct_raw.shape[-1] == 1:
+            ct_raw = ct_raw[..., 0]
+        ct_vol = reorient_to_ras(
+            data_xyz=ct_raw,
+            affine_ras=np.asarray(ct_img.affine, dtype=np.float64),
+            source_format="nifti",
+            dtype=np.float32,
+        )
+        image = ct_vol.array
+        label = np.zeros(image.shape, dtype=np.uint8)
+        for class_id, seg_entry in seg_entries:
+            seg_img = decompress_nifti_bytes(WORKER_ZIP_HANDLE.read(seg_entry), seg_entry)
+            seg_raw = np.asarray(seg_img.dataobj)
+            if seg_raw.ndim == 4 and seg_raw.shape[-1] == 1:
+                seg_raw = seg_raw[..., 0]
+            seg_vol = reorient_to_ras(
+                data_xyz=seg_raw,
+                affine_ras=np.asarray(seg_img.affine, dtype=np.float64),
+                source_format="nifti",
+                dtype=np.uint8,
+            )
+            label[seg_vol.array > 0] = class_id
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if np.isfinite(image).all() and float(image.min()) >= -32768.0 and float(image.max()) <= 32767.0:
+            ct_to_save = np.rint(image).astype(np.int16)
+        else:
+            ct_to_save = image.astype(np.float32, copy=False)
+
+        coords_by_cls = extract_class_coords(
+            label, task_spec.num_classes, max_per_class=DEFAULT_MAX_COORDS_PER_CLASS, rng=rng
+        )
+        tmp_ct = out_dir / "ct.tmp.npy"
+        tmp_lbl = out_dir / "label.tmp.npy"
+        tmp_coords = out_dir / "fg_coords.tmp.npz"
+        np.save(tmp_ct, ct_to_save)
+        np.save(tmp_lbl, label)
+        np.savez(tmp_coords, **{f"c{cid}": arr for cid, arr in coords_by_cls.items()})
+        os.replace(tmp_ct, ct_out)
+        os.replace(tmp_lbl, lbl_out)
+        os.replace(tmp_coords, coords_out)
+        fg = image[label > 0] if collect_fg else None
+        del image, label, ct_to_save
+
+    if fg is None or fg.size == 0:
+        return case_id, None
+    if fg.size > max_voxels:
+        fg = fg[rng.choice(fg.size, size=max_voxels, replace=False)]
+    return case_id, fg.astype(np.float32, copy=False)
+
+
+def pack_zip_streaming(
+    zip_path: Path,
+    packed_dir: Path,
+    task_name: str,
+    config_path: Path,
+    workers: int = 4,
+    val_holdout: int = DEFAULT_VAL_HOLDOUT,
+    split_seed: int = DEFAULT_SPLIT_SEED,
+    max_voxels_per_case: int = 100_000,
+) -> Path:
+    """Stream directly from TotalSegmentator zip into packed .npy + fg_coords.npz (zero raw/ disk writes)."""
+    from training.dataset import read_totalseg_meta
+
+    task_spec = load_task_spec(config_path, task_name)
+    name_to_id = task_spec.name_to_id
+    packed_dir.mkdir(parents=True, exist_ok=True)
+
+    case_ct: dict[str, str] = {}
+    case_segs: dict[str, list[tuple[int, str]]] = {}
+    meta_splits: dict[str, str] = {}
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        members = zf.infolist()
+        top_prefixes = {m.filename.split("/", 1)[0] for m in members if "/" in m.filename}
+        strip_prefix = next(iter(top_prefixes)) + "/" if len(top_prefixes) == 1 and not next(iter(top_prefixes)).startswith("s") else ""
+        for info in members:
+            if info.is_dir():
+                continue
+            rel = info.filename[len(strip_prefix) :] if strip_prefix and info.filename.startswith(strip_prefix) else info.filename
+            if not rel or rel.startswith("__MACOSX"):
+                continue
+            parts = rel.split("/")
+            if len(parts) == 1 and parts[0] == "meta.csv":
+                meta_bytes = zf.read(info.filename)
+                meta_path = packed_dir / "meta.csv"
+                meta_path.write_bytes(meta_bytes)
+                meta_splits = read_totalseg_meta(meta_path)
+            elif len(parts) == 2 and parts[1] in ("ct.nii.gz", "ct.nii"):
+                case_ct[parts[0]] = info.filename
+            elif len(parts) == 3 and parts[1] == "segmentations":
+                struct_name = parts[2].removesuffix(".nii.gz").removesuffix(".nii")
+                if struct_name in name_to_id:
+                    case_segs.setdefault(parts[0], []).append((name_to_id[struct_name], info.filename))
+
+    all_ids = sorted(case_ct)
+    train_pool = [cid for cid in all_ids if meta_splits.get(cid, "train") in ("train", "val")]
+    if val_holdout > 0 and len(train_pool) > val_holdout:
+        shuffled = list(train_pool)
+        random.Random(split_seed).shuffle(shuffled)
+        val_ids = set(shuffled[:val_holdout])
+        train_ids = {cid for cid in train_pool if cid not in val_ids}
+    else:
+        train_ids = set(train_pool)
+
+    task_dict = task_spec.model_dump()
+    work_items = [
+        (
+            cid,
+            case_ct[cid],
+            sorted(case_segs.get(cid, []), key=lambda item: item[0]),
+            str(packed_dir / cid),
+            task_dict,
+            cid in train_ids,
+            max_voxels_per_case,
+            split_seed + idx,
+        )
+        for idx, cid in enumerate(all_ids)
+    ]
+
+    backend = "isal" if FAST_GZIP is not None else "stdlib-gzip"
+    print(f"[stream-pack:{backend}] Packing {len(work_items)} cases directly from {zip_path.name} using {workers} workers -> {packed_dir}", flush=True)
+    t0 = time.monotonic()
+    fg_samples: list[np.ndarray] = []
+    done = 0
+
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=max(1, workers),
+        max_tasks_per_child=100,
+        initializer=init_zip_worker,
+        initargs=(str(zip_path),),
+    ) as pool:
+        for _, fg in pool.map(pack_zip_case, work_items, chunksize=1):
+            done += 1
+            if fg is not None and fg.size > 0:
+                fg_samples.append(fg)
+            if done % 100 == 0 or done == len(work_items):
+                print(f"[stream-pack] {done}/{len(work_items)} cases ({time.monotonic() - t0:.1f}s)", flush=True)
+
+    stats_path = packed_dir / "intensity_stats.json"
+    if fg_samples:
+        all_fg = np.concatenate(fg_samples, axis=0)
+        p0_5, p99_5 = np.percentile(all_fg, [0.5, 99.5]).astype(np.float64)
+        clipped = np.clip(all_fg, p0_5, p99_5)
+        stats = {
+            "task": task_name,
+            "num_cases": len(train_ids),
+            "clip_bounds": [float(p0_5), float(p99_5)],
+            "mean": float(clipped.mean()),
+            "std": float(max(clipped.std(), 1e-6)),
+        }
+        stats_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+        print(f"[stats] Saved {stats_path}: {stats}", flush=True)
+    return stats_path
+
+
 @app.command("pull")
 def cmd_pull(
     dest_root: Annotated[Path, typer.Option("--dest-root", help="Root directory for dataset download and extraction.")] = Path("/tmp/totalseg_v3"),
@@ -342,6 +579,7 @@ def cmd_pull(
     workers: Annotated[int, typer.Option("--workers", help="CPU worker processes for .npy packing.")] = max(1, min(2, os.cpu_count() or 2)),
     prefer_mirror: Annotated[bool, typer.Option("--prefer-mirror/--no-prefer-mirror", help="Try official Dropbox mirror before Zenodo.")] = True,
     keep_zip: Annotated[bool, typer.Option("--keep-zip/--no-keep-zip", help="Keep downloaded zip archive after extraction.")] = False,
+    delete_raw_after_pack: Annotated[bool, typer.Option("--delete-raw-after-pack/--keep-raw-after-pack", help="Delete each raw case folder right after packing to .npy to save disk.")] = False,
     record_id: Annotated[str, typer.Option("--record-id", help="Zenodo record ID.")] = ZENODO_RECORD_ID,
 ) -> None:
     """Download TotalSegmentator v3.0.0, extract required files, and optionally pack to .npy."""
@@ -370,26 +608,37 @@ def cmd_pull(
     if not downloaded:
         raise typer.Exit(code=1)
 
-    required_structures = resolve_required_structures(config_path, tasks)
-    raw_dir = dest_root / "raw"
-    extract_zip_selective(zip_path, raw_dir, required_structures=required_structures)
-
-    if not keep_zip:
-        zip_path.unlink(missing_ok=True)
-        print(f"[cleanup] Removed archive {zip_path}", flush=True)
-
-    train_cases = discover_totalseg_cases(raw_dir, split="train")
-    val_cases = discover_totalseg_cases(raw_dir, split="val")
-    test_cases = discover_totalseg_cases(raw_dir, split="test")
-    print(f"[verify] Discovered raw cases: train={len(train_cases)} val={len(val_cases)} test={len(test_cases)}", flush=True)
-
-    if pack_task:
+    if pack_task and not delete_raw_after_pack:
+        required_structures = resolve_required_structures(config_path, tasks)
+        raw_dir = dest_root / "raw"
+        extract_zip_selective(zip_path, raw_dir, required_structures=required_structures)
+        if not keep_zip:
+            zip_path.unlink(missing_ok=True)
+            print(f"[cleanup] Removed archive {zip_path}", flush=True)
         packed_dir = dest_root / f"packed_{pack_task}"
-        pack_task_to_npy(raw_dir, packed_dir, pack_task, config_path, workers=workers)
+        pack_task_to_npy(raw_dir, packed_dir, pack_task, config_path, workers=workers, delete_raw=False)
+    elif pack_task:
+        # Fast path: stream directly from zip into packed .npy without writing 36 GB of raw NIfTIs.
+        packed_dir = dest_root / f"packed_{pack_task}"
+        pack_zip_streaming(zip_path, packed_dir, pack_task, config_path, workers=workers)
+        if not keep_zip:
+            zip_path.unlink(missing_ok=True)
+            print(f"[cleanup] Removed archive {zip_path}", flush=True)
         p_train = discover_totalseg_cases(packed_dir, split="train")
         p_val = discover_totalseg_cases(packed_dir, split="val")
         p_test = discover_totalseg_cases(packed_dir, split="test")
         print(f"[verify] Discovered packed cases: train={len(p_train)} val={len(p_val)} test={len(p_test)}", flush=True)
+    else:
+        required_structures = resolve_required_structures(config_path, tasks)
+        raw_dir = dest_root / "raw"
+        extract_zip_selective(zip_path, raw_dir, required_structures=required_structures)
+        if not keep_zip:
+            zip_path.unlink(missing_ok=True)
+            print(f"[cleanup] Removed archive {zip_path}", flush=True)
+        train_cases = discover_totalseg_cases(raw_dir, split="train")
+        val_cases = discover_totalseg_cases(raw_dir, split="val")
+        test_cases = discover_totalseg_cases(raw_dir, split="test")
+        print(f"[verify] Discovered raw cases: train={len(train_cases)} val={len(val_cases)} test={len(test_cases)}", flush=True)
 
 
 if __name__ == "__main__":

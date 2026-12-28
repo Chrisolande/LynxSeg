@@ -1,14 +1,20 @@
-"""Loss functions for FennecSeg 3D CT segmentation backed by MONAI DiceLoss."""
+"""Loss functions for FennecSeg 3D CT segmentation (zero-onehot, sync-free, torch.compile-friendly)."""
 
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
-from monai.losses import DiceLoss
+import torch.nn.functional as F
 
 
 class PresentClassSoftDiceLoss(nn.Module):
-    """Batch-level soft Dice loss averaged over present foreground classes."""
+    """Batch-level soft Dice loss averaged over present foreground classes.
+
+    Computes per-class intersections via index gather + scatter_add without
+    materializing a full ``(B, C, D, H, W)`` one-hot tensor, supports arbitrary
+    ``ignore_index`` values (including negative values such as ``-100``), and
+    performs zero GPU-to-CPU synchronizations.
+    """
 
     def __init__(
         self,
@@ -18,49 +24,63 @@ class PresentClassSoftDiceLoss(nn.Module):
         ignore_index: int = -100,
     ) -> None:
         super().__init__()
-        self.include_background = include_background
-        self.present_only = present_only
-        self.ignore_index = ignore_index
-        self.dice = DiceLoss(
-            include_background=include_background,
-            to_onehot_y=True,
-            softmax=True,
-            batch=True,
-            smooth_nr=smooth,
-            smooth_dr=smooth,
-            reduction="none",
-            ignore_index=ignore_index if ignore_index >= 0 else None,
-        )
+        self.smooth = float(smooth)
+        self.include_background = bool(include_background)
+        self.present_only = bool(present_only)
+        self.ignore_index = int(ignore_index)
 
-    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        if target.ndim == logits.ndim and target.shape[1] == 1:
+    def forward_from_probs(self, probs: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Compute batch soft Dice loss from float32 softmax probabilities ``(B, C, ...)``."""
+        if target.ndim == probs.ndim and target.shape[1] == 1:
             target = target[:, 0]
-        if target.ndim != logits.ndim - 1:
+        if target.ndim != probs.ndim - 1:
             raise ValueError(
-                f"Expected target with {logits.ndim - 1} dims matching logits {tuple(logits.shape)}, "
+                f"Expected target with {probs.ndim - 1} dims matching probs {tuple(probs.shape)}, "
                 f"got target shape {tuple(target.shape)}."
             )
 
-        num_classes = logits.shape[1]
+        batch_size, num_classes = int(probs.shape[0]), int(probs.shape[1])
         start_class = 0 if self.include_background else 1
         if start_class >= num_classes:
-            return logits.new_zeros((), dtype=torch.float32)
+            return probs.sum() * 0.0
 
-        target_long = target.long()
-        per_class = self.dice(logits.float(), target_long.unsqueeze(1)).reshape(-1)
+        probs_flat = probs.float().reshape(batch_size, num_classes, -1)
+        tgt_flat = target.long().reshape(batch_size, -1)
+
+        valid_mask = (tgt_flat != self.ignore_index) & (tgt_flat >= 0) & (tgt_flat < num_classes)
+        safe_tgt = torch.where(valid_mask, tgt_flat, torch.zeros_like(tgt_flat))
+        valid_f = valid_mask.to(dtype=probs_flat.dtype)
+
+        p_at_tgt = probs_flat.gather(1, safe_tgt.unsqueeze(1)).squeeze(1) * valid_f
+        safe_tgt_1d = safe_tgt.reshape(-1)
+        inter = probs_flat.new_zeros((num_classes,))
+        inter.scatter_add_(0, safe_tgt_1d, p_at_tgt.reshape(-1))
+
+        tgt_sum = probs_flat.new_zeros((num_classes,))
+        tgt_sum.scatter_add_(0, safe_tgt_1d, valid_f.reshape(-1))
+
+        # Single batched GEMV: (B, C, N) @ (B, N, 1) -> (B, C, 1) with zero (B, C, N) temp copy.
+        pred_sum = torch.bmm(probs_flat, valid_f.unsqueeze(-1)).sum(dim=0).squeeze(-1)
+
+        fg_inter = inter[start_class:]
+        fg_pred = pred_sum[start_class:]
+        fg_tgt = tgt_sum[start_class:]
+        per_class = 1.0 - (2.0 * fg_inter + self.smooth) / (fg_pred + fg_tgt + self.smooth)
+
         if not self.present_only:
             return per_class.mean()
 
-        flat = target_long[target_long != self.ignore_index] if self.ignore_index >= 0 else target_long.reshape(-1)
-        valid = flat[(flat >= start_class) & (flat < num_classes)]
-        if valid.numel() == 0:
-            return (logits.float().sum() * 0.0)
-        present_mask = torch.bincount(valid, minlength=num_classes)[start_class:num_classes] > 0
-        return per_class[present_mask].mean()
+        present = (fg_tgt > 0.0).to(dtype=per_class.dtype)
+        present_count = present.sum()
+        return (per_class * present).sum() / present_count.clamp_min(1.0)
+
+    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        probs = F.softmax(logits.float(), dim=1)
+        return self.forward_from_probs(probs, target)
 
 
 class DiceCELoss(nn.Module):
-    """Combined Cross-Entropy and Present-Class Batch Soft Dice loss."""
+    """Combined Cross-Entropy and Present-Class Batch Soft Dice loss sharing one log_softmax."""
 
     def __init__(
         self,
@@ -72,9 +92,9 @@ class DiceCELoss(nn.Module):
         ignore_index: int = -100,
     ) -> None:
         super().__init__()
-        self.ce_weight = ce_weight
-        self.dice_weight = dice_weight
-        self.ce_loss = nn.CrossEntropyLoss(ignore_index=ignore_index)
+        self.ce_weight = float(ce_weight)
+        self.dice_weight = float(dice_weight)
+        self.ignore_index = int(ignore_index)
         self.dice_loss = PresentClassSoftDiceLoss(
             smooth=smooth,
             include_background=include_background,
@@ -88,8 +108,9 @@ class DiceCELoss(nn.Module):
         if target.ndim == logits.ndim and target.shape[1] == 1:
             target = target[:, 0]
         target_long = target.long()
-        ce_val = self.ce_loss(logits.float(), target_long)
-        dice_val = self.dice_loss(logits, target_long)
+        log_probs = F.log_softmax(logits.float(), dim=1)
+        ce_val = F.nll_loss(log_probs, target_long, ignore_index=self.ignore_index)
+        dice_val = self.dice_loss.forward_from_probs(log_probs.exp(), target_long)
         return self.ce_weight * ce_val + self.dice_weight * dice_val, ce_val, dice_val
 
     def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:

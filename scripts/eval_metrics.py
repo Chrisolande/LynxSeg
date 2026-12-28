@@ -8,9 +8,8 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import numpy as np
-import torch
 import typer
-from monai.metrics import compute_dice, compute_surface_dice
+from monai.metrics.utils import get_mask_edges, get_surface_distance
 from rich.console import Console
 from rich.table import Table
 
@@ -28,19 +27,51 @@ DEFAULT_TASKS_YAML = Path(__file__).resolve().parent.parent / "configs" / "tasks
 DEFAULT_TOLERANCES_MM: tuple[float, ...] = (2.0, 3.0)
 
 
-def to_binary_5d(mask: np.ndarray) -> torch.Tensor:
-    return torch.from_numpy(np.ascontiguousarray(mask, dtype=bool)).unsqueeze(0).unsqueeze(0)
-
-
 def compute_binary_dice(pred_mask: np.ndarray, gt_mask: np.ndarray) -> float | None:
-    """Compute 3D Dice score via MONAI; returns None when both masks are empty."""
-    pred_any, gt_any = bool(np.any(pred_mask)), bool(np.any(gt_mask))
-    if not pred_any and not gt_any:
+    """Compute 3D binary Dice score in NumPy; returns None when both masks are empty."""
+    pred_bool = np.asarray(pred_mask, dtype=bool)
+    gt_bool = np.asarray(gt_mask, dtype=bool)
+    pred_sum = int(np.count_nonzero(pred_bool))
+    gt_sum = int(np.count_nonzero(gt_bool))
+    if pred_sum == 0 and gt_sum == 0:
         return None
-    if not pred_any or not gt_any:
+    if pred_sum == 0 or gt_sum == 0:
         return 0.0
-    val = float(compute_dice(to_binary_5d(pred_mask), to_binary_5d(gt_mask), include_background=True, ignore_empty=True).item())
-    return None if np.isnan(val) else val
+    inter = int(np.count_nonzero(pred_bool & gt_bool))
+    return float(2.0 * inter / (pred_sum + gt_sum))
+
+
+def compute_binary_nsd_multi(
+    pred_mask: np.ndarray,
+    gt_mask: np.ndarray,
+    spacing_zyx: Sequence[float],
+    tolerances_mm: Sequence[float],
+) -> dict[float, float | None]:
+    """Compute Normalised Surface Dice across multiple tolerances with a single 3D EDT pass."""
+    spacing = tuple(float(s) for s in spacing_zyx)
+    if len(spacing) != 3 or any(s <= 0 for s in spacing):
+        raise ValueError(f"spacing_zyx must contain 3 positive floats, got {spacing_zyx}.")
+    tols = [float(t) for t in tolerances_mm]
+    pred_bool = np.asarray(pred_mask, dtype=bool)
+    gt_bool = np.asarray(gt_mask, dtype=bool)
+    pred_any, gt_any = bool(np.any(pred_bool)), bool(np.any(gt_bool))
+    if not pred_any and not gt_any:
+        return dict.fromkeys(tols, None)
+    if not pred_any or not gt_any:
+        return dict.fromkeys(tols, 0.0)
+
+    edges_pred, edges_gt = get_mask_edges(pred_bool, gt_bool, crop=True)
+    d_pred_to_gt = np.asarray(get_surface_distance(edges_pred, edges_gt, spacing=spacing), dtype=np.float64)
+    d_gt_to_pred = np.asarray(get_surface_distance(edges_gt, edges_pred, spacing=spacing), dtype=np.float64)
+    total_surface = int(d_pred_to_gt.size + d_gt_to_pred.size)
+    if total_surface == 0:
+        return dict.fromkeys(tols, 1.0)
+
+    out: dict[float, float | None] = {}
+    for tol in tols:
+        matched = int(np.count_nonzero(d_pred_to_gt <= tol) + np.count_nonzero(d_gt_to_pred <= tol))
+        out[tol] = float(matched / total_surface)
+    return out
 
 
 def compute_binary_nsd(
@@ -49,26 +80,8 @@ def compute_binary_nsd(
     spacing_zyx: Sequence[float],
     tolerance_mm: float,
 ) -> float | None:
-    """Compute Normalised Surface Dice (NSD) at ``tolerance_mm`` via MONAI."""
-    spacing = tuple(float(s) for s in spacing_zyx)
-    if len(spacing) != 3 or any(s <= 0 for s in spacing):
-        raise ValueError(f"spacing_zyx must contain 3 positive floats, got {spacing_zyx}.")
-    pred_any, gt_any = bool(np.any(pred_mask)), bool(np.any(gt_mask))
-    if not pred_any and not gt_any:
-        return None
-    if not pred_any or not gt_any:
-        return 0.0
-    val = float(
-        compute_surface_dice(
-            y_pred=to_binary_5d(pred_mask),
-            y=to_binary_5d(gt_mask),
-            class_thresholds=[float(tolerance_mm)],
-            include_background=True,
-            spacing=spacing,
-            use_subvoxels=False,
-        ).item()
-    )
-    return None if np.isnan(val) else val
+    """Compute Normalised Surface Dice (NSD) at ``tolerance_mm``."""
+    return compute_binary_nsd_multi(pred_mask, gt_mask, spacing_zyx, [float(tolerance_mm)])[float(tolerance_mm)]
 
 
 def format_tolerance_key(tolerance_mm: float) -> str:
@@ -112,8 +125,9 @@ def evaluate_scan_pair(
             sub_pred, sub_gt = pred_mask, gt_mask
 
         metrics: dict[str, float | None] = {"dice": compute_binary_dice(sub_pred, sub_gt)}
+        nsd_by_tol = compute_binary_nsd_multi(sub_pred, sub_gt, spacing_zyx, tolerances_mm)
         for tol in tolerances_mm:
-            metrics[format_tolerance_key(tol)] = compute_binary_nsd(sub_pred, sub_gt, spacing_zyx, float(tol))
+            metrics[format_tolerance_key(tol)] = nsd_by_tol[float(tol)]
         results[class_id] = metrics
     return results
 

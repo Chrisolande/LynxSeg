@@ -58,17 +58,23 @@ class BasicResidualBlock3D(nn.Module):
         self.act2 = nn.LeakyReLU(negative_slope=negative_slope, inplace=True)
 
         if stride != 1 or in_channels != out_channels:
-            self.skip = nn.Sequential(
-                nn.Conv3d(
-                    in_channels,
-                    out_channels,
-                    kernel_size=1,
-                    stride=stride,
-                    padding=0,
-                    bias=True,
-                ),
-                nn.InstanceNorm3d(out_channels, affine=True),
+            skip_layers: list[nn.Module] = []
+            if stride != 1:
+                skip_layers.append(nn.AvgPool3d(kernel_size=stride, stride=stride))
+            skip_layers.extend(
+                [
+                    nn.Conv3d(
+                        in_channels,
+                        out_channels,
+                        kernel_size=1,
+                        stride=1,
+                        padding=0,
+                        bias=True,
+                    ),
+                    nn.InstanceNorm3d(out_channels, affine=True),
+                ]
             )
+            self.skip = nn.Sequential(*skip_layers)
         else:
             self.skip = nn.Identity()
 
@@ -295,17 +301,36 @@ def load_warm_start_weights(
     model: nn.Module,
     ckpt_path: str | Path,
     map_location: str | torch.device = "cpu",
-    skip_prefixes: Sequence[str] = ("seg_head.",),
+    skip_prefixes: Sequence[str] | None = None,
+    target_task: str | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Load matching encoder/decoder weights from a checkpoint or safetensors file."""
-    state, _ = load_checkpoint_state(ckpt_path, map_location=map_location)
+    """Load matching weights from a checkpoint or safetensors file.
+
+    When ``skip_prefixes`` is None:
+    - If ``target_task`` matches the checkpoint's recorded ``task``, all shape-matching
+      weights including ``seg_head`` are loaded (same-task curriculum warm-start).
+    - Otherwise ``("seg_head.",)`` is skipped (cross-task warm-start).
+    """
+    state, meta = load_checkpoint_state(ckpt_path, map_location=map_location)
+    if skip_prefixes is None:
+        ckpt_task = meta.get("task")
+        effective_skip: Sequence[str] = (
+            () if (target_task is not None and ckpt_task == target_task) else ("seg_head.",)
+        )
+    else:
+        effective_skip = skip_prefixes
+
     model_state = model.state_dict()
     loaded_keys: list[str] = []
     skipped_keys: list[str] = []
     filtered: dict[str, torch.Tensor] = {}
 
     for key, value in state.items():
-        if any(key.startswith(prefix) for prefix in skip_prefixes) or key not in model_state or model_state[key].shape != value.shape:
+        if (
+            any(key.startswith(prefix) for prefix in effective_skip)
+            or key not in model_state
+            or model_state[key].shape != value.shape
+        ):
             skipped_keys.append(key)
             continue
         filtered[key] = value

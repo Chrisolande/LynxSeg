@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import os
-import random
+import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
@@ -56,7 +57,7 @@ class TrainConfig:
     task: str = "abdomen14"
     config_path: str = str(DEFAULT_TASKS_YAML)
     stats_path: str | None = None
-    compute_stats: bool = False
+    compute_stats: bool = True
     budget_hours: float | None = None
     budget_seconds: float = 4.5 * 3600.0
     session_hours: float | None = None
@@ -76,7 +77,8 @@ class TrainConfig:
     weight_decay: float = DEFAULT_WEIGHT_DECAY
     poly_power: float = DEFAULT_POLY_POWER
     use_amp: bool = True
-    channels_last_3d: bool = True
+    channels_last_3d: bool = False
+    compile_model: bool = False
     use_augment: bool = True
     grad_clip_norm: float = 12.0
     warm_start: str | None = None
@@ -128,16 +130,10 @@ def load_kaggle_secrets_if_available() -> None:
                 pass
 
 
-def iter_infinite(
-    loader: DataLoader,
-    dataset: TotalSegmentatorDataset | None = None,
-    shuffle_seed: int = 42,
-) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+def iter_infinite(loader: DataLoader) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """Yield batches indefinitely without caching batches in memory and reshuffling DDP epochs."""
     epoch = 0
     while True:
-        if dataset is not None and dataset.patches_per_case > 1:
-            random.Random(shuffle_seed + epoch).shuffle(dataset.cases)
         if hasattr(loader, "set_epoch"):
             loader.set_epoch(epoch)
         elif hasattr(loader, "sampler") and hasattr(loader.sampler, "set_epoch"):
@@ -146,44 +142,60 @@ def iter_infinite(
         epoch += 1
 
 
-def should_stop_distributed(
+def sync_distributed_schedule(
     scheduler: WallClockPolyScheduler,
     accelerator: Accelerator,
     session_start: float,
     session_limit_seconds: float | None,
-) -> bool:
-    """Broadcast rank 0's wall-clock and session-limit stop decision across all DDP ranks."""
+) -> tuple[bool, float]:
+    """Broadcast rank 0's stop flag and wall-clock progress so all DDP ranks share identical LR."""
     session_expired = session_limit_seconds is not None and (time.monotonic() - session_start) >= session_limit_seconds
     stop = scheduler.should_stop() or session_expired
+    elapsed = float(scheduler.elapsed_seconds())
     if accelerator.num_processes <= 1 or not dist.is_initialized():
-        return stop
-    flag = torch.tensor([1 if stop else 0], dtype=torch.int64, device=accelerator.device)
-    dist.broadcast(flag, src=0)
-    return bool(flag.item())
+        return stop, elapsed
+    state = torch.tensor([1.0 if stop else 0.0, elapsed], dtype=torch.float64, device=accelerator.device)
+    dist.broadcast(state, src=0)
+    return bool(state[0].item() >= 0.5), float(state[1].item())
 
 
 def load_or_compute_stats(
     task_spec: TaskSpec,
     train_cases: Sequence[Any],
+    data_root: str | Path,
+    output_dir: str | Path,
     stats_path: str | Path | None = None,
-    compute_stats: bool = False,
+    compute_stats: bool = True,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Load foreground intensity stats from JSON or compute them from train cases."""
+    """Load foreground intensity stats from JSON or compute them from the training split (no placeholders)."""
     if stats_path is not None:
         path = Path(stats_path)
         if path.is_file():
             return json.loads(path.read_text(encoding="utf-8"))
         if not compute_stats:
             raise FileNotFoundError(f"Intensity stats file not found: {path}")
+
+    for candidate in (Path(data_root) / "intensity_stats.json", Path(output_dir) / "intensity_stats.json"):
+        if candidate.is_file():
+            return json.loads(candidate.read_text(encoding="utf-8"))
+
+    if task_spec.clip_bounds is not None and task_spec.mean is not None and task_spec.std is not None:
+        return {
+            "task": task_spec.name,
+            "clip_bounds": list(task_spec.clip_bounds),
+            "mean": float(task_spec.mean),
+            "std": float(task_spec.std),
+        }
+
     if compute_stats:
-        return compute_intensity_stats(train_cases, task_spec, seed=seed, save_path=stats_path)
-    return {
-        "task": task_spec.name,
-        "clip_bounds": list(task_spec.clip_bounds),
-        "mean": float(task_spec.mean),
-        "std": float(task_spec.std),
-    }
+        save_target = Path(stats_path) if stats_path is not None else (Path(output_dir) / "intensity_stats.json")
+        return compute_intensity_stats(train_cases, task_spec, seed=seed, save_path=save_target)
+
+    raise ValueError(
+        f"No real foreground intensity statistics found for task '{task_spec.name}'. "
+        "Provide --stats-path, generate <data_root>/intensity_stats.json, or leave --compute-stats enabled."
+    )
 
 
 def save_checkpoint(
@@ -197,28 +209,29 @@ def save_checkpoint(
     config: TrainConfig,
     best_val_loss: float | None = None,
     wandb_run_id: str | None = None,
+    scaler_state_dict: dict[str, Any] | None = None,
 ) -> Path:
     """Atomically save a resumable training checkpoint compatible with ``scripts/export_package.py``."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
-    torch.save(
-        {
-            "step": int(step),
-            "model_state_dict": model.state_dict(),
-            "model_config": model.config_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "scheduler_state_dict": scheduler.state_dict(),
-            "task": task_spec.name,
-            "version": task_spec.version,
-            "intensity_stats": intensity_stats,
-            "best_val_loss": best_val_loss,
-            "wandb_run_id": wandb_run_id,
-            "train_config": config.to_dict(),
-            "elapsed_seconds": float(scheduler.elapsed_seconds()),
-        },
-        tmp_path,
-    )
+    payload: dict[str, Any] = {
+        "step": int(step),
+        "model_state_dict": model.state_dict(),
+        "model_config": model.config_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict(),
+        "task": task_spec.name,
+        "version": task_spec.version,
+        "intensity_stats": intensity_stats,
+        "best_val_loss": best_val_loss,
+        "wandb_run_id": wandb_run_id,
+        "train_config": config.to_dict(),
+        "elapsed_seconds": float(scheduler.elapsed_seconds()),
+    }
+    if scaler_state_dict is not None:
+        payload["scaler_state_dict"] = scaler_state_dict
+    torch.save(payload, tmp_path)
     os.replace(tmp_path, out_path)
     return out_path
 
@@ -230,8 +243,10 @@ def sync_checkpoint_remote(
     step: int,
     hub_repo_id: str | None = None,
     kaggle_dataset_slug: str | None = None,
+    remote_name: str | None = None,
 ) -> None:
     """Optionally sync saved checkpoints to a private HF Hub repo and/or Kaggle Dataset."""
+    target_name = remote_name or ckpt_path.name
     if hub_repo_id:
         try:
             from huggingface_hub import HfApi
@@ -240,11 +255,11 @@ def sync_checkpoint_remote(
             api.create_repo(repo_id=hub_repo_id, private=True, exist_ok=True)
             api.upload_file(
                 path_or_fileobj=str(ckpt_path),
-                path_in_repo=f"{task_name}/{ckpt_path.name}",
+                path_in_repo=f"{task_name}/{target_name}",
                 repo_id=hub_repo_id,
-                commit_message=f"{task_name}: checkpoint {ckpt_path.name} at step {step}",
+                commit_message=f"{task_name}: checkpoint {target_name} at step {step}",
             )
-            print(f"[sync-hub] uploaded {ckpt_path.name} -> {hub_repo_id}", flush=True)
+            print(f"[sync-hub] uploaded {target_name} -> {hub_repo_id}", flush=True)
         except Exception as exc:
             print(f"[sync-hub] warning: upload failed ({exc})", flush=True)
 
@@ -292,13 +307,16 @@ def evaluate_val_loss(
     accelerator: Accelerator,
     max_batches: int = 10,
     use_channels_last_3d: bool = False,
+    val_seed: int = 12345,
 ) -> dict[str, float]:
-    """Compute mean validation total, CE, and Dice loss over held-out patches."""
+    """Compute deterministic mean validation total, CE, and Dice loss over held-out patches."""
     was_training = model.training
     model.eval()
-    totals = [0.0, 0.0, 0.0]
+    if isinstance(val_loader.dataset, TotalSegmentatorDataset):
+        val_loader.dataset.set_rng_seed(val_seed)
+    totals = torch.zeros(3, device=accelerator.device, dtype=torch.float32)
     count = 0
-    with torch.no_grad():
+    with torch.inference_mode():
         for images, targets in val_loader:
             images = images.to(accelerator.device, non_blocking=True)
             if use_channels_last_3d:
@@ -307,16 +325,17 @@ def evaluate_val_loss(
             with accelerator.autocast():
                 logits = model(images)
             total_loss, ce_loss, dice_loss = criterion.forward_with_components(logits, targets)
-            totals[0] += float(total_loss.detach().cpu().item())
-            totals[1] += float(ce_loss.detach().cpu().item())
-            totals[2] += float(dice_loss.detach().cpu().item())
+            totals[0] += total_loss.detach()
+            totals[1] += ce_loss.detach()
+            totals[2] += dice_loss.detach()
             count += 1
             if count >= max_batches:
                 break
     if was_training:
         model.train()
     denom = max(count, 1)
-    return {"val_loss": totals[0] / denom, "val_ce": totals[1] / denom, "val_dice": totals[2] / denom, "val_batches": float(count)}
+    vals = (totals / float(denom)).cpu().tolist()
+    return {"val_loss": float(vals[0]), "val_ce": float(vals[1]), "val_dice": float(vals[2]), "val_batches": float(count)}
 
 
 def train_one_step(
@@ -329,8 +348,8 @@ def train_one_step(
     augmenter: GPUAugmentation3D | None = None,
     grad_clip_norm: float = 12.0,
     use_channels_last_3d: bool = False,
-) -> dict[str, float]:
-    """Execute one Accelerate-managed forward/backward/optimizer update step."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Execute one Accelerate-managed update step returning detached GPU loss tensors (zero CUDA sync)."""
     if augmenter is not None:
         images, targets = augmenter(images, targets)
         assert targets is not None
@@ -346,11 +365,7 @@ def train_one_step(
     if grad_clip_norm > 0.0 and accelerator.sync_gradients:
         accelerator.clip_grad_norm_(model.parameters(), grad_clip_norm)
     optimizer.step()
-    return {
-        "loss": float(total_loss.detach().cpu().item()),
-        "ce": float(ce_loss.detach().cpu().item()),
-        "dice": float(dice_loss.detach().cpu().item()),
-    }
+    return total_loss.detach(), ce_loss.detach(), dice_loss.detach()
 
 
 def run_training(config: TrainConfig) -> dict[str, Any]:
@@ -380,6 +395,8 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
     use_cl3d = bool(config.channels_last_3d and accelerator.device.type == "cuda")
     if accelerator.device.type == "cuda":
         torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     output_dir = Path(config.output_dir)
     if accelerator.is_main_process:
@@ -393,7 +410,9 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
         raise RuntimeError(f"No training cases found in {config.data_root}")
 
     stats_holder: list[dict[str, Any] | None] = [
-        load_or_compute_stats(task_spec, train_cases, config.stats_path, config.compute_stats, config.seed)
+        load_or_compute_stats(
+            task_spec, train_cases, config.data_root, output_dir, config.stats_path, config.compute_stats, config.seed
+        )
         if accelerator.is_main_process
         else None
     ]
@@ -413,7 +432,7 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
         seed=config.seed + accelerator.process_index,
     )
     train_loader = build_dataloader(
-        train_ds, config.batch_size, config.patches_per_case <= 1, config.num_workers,
+        train_ds, config.batch_size, True, config.num_workers,
         pin_memory=config.pin_memory and accelerator.device.type == "cuda",
         drop_last=len(train_ds) >= config.batch_size,
         prefetch_factor=config.prefetch_factor,
@@ -425,10 +444,10 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
             val_cases, task_spec, config.patch_size, config.fg_prob, False,
             True, clip_bounds, mean_val, std_val, config.cache_in_memory, config.cache_max_items, seed=config.seed + 1,
         )
+        # Keep val num_workers=0 so deterministic RNG reset works cleanly on every eval.
         val_loader = build_dataloader(
-            val_ds, min(config.batch_size, max(1, len(val_ds))), False, config.num_workers,
+            val_ds, min(config.batch_size, max(1, len(val_ds))), False, 0,
             pin_memory=config.pin_memory and accelerator.device.type == "cuda", drop_last=False,
-            prefetch_factor=config.prefetch_factor,
         )
 
     raw_model = ResidualEncoderUNet3D(num_classes=task_spec.num_classes)
@@ -438,10 +457,13 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
 
     warm_loaded, warm_skipped = ([], [])
     if config.warm_start and not config.resume:
-        warm_loaded, warm_skipped = load_warm_start_weights(raw_model, config.warm_start, map_location="cpu")
+        warm_loaded, warm_skipped = load_warm_start_weights(
+            raw_model, config.warm_start, map_location="cpu", target_task=task_spec.name
+        )
         if accelerator.is_main_process:
             print(f"[warm-start] Loaded {len(warm_loaded)} tensors, skipped {len(warm_skipped)} from {config.warm_start}", flush=True)
 
+    raw_model = raw_model.to(accelerator.device)
     optimizer = build_optimizer(raw_model, config.initial_lr, config.momentum, config.nesterov, config.weight_decay)
     scheduler = WallClockPolyScheduler(optimizer, budget_seconds=budget_seconds, initial_lr=config.initial_lr, power=config.poly_power)
     criterion = DiceCELoss(ce_weight=config.ce_weight, dice_weight=config.dice_weight, present_only=config.loss_present_only)
@@ -450,15 +472,22 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
     step = 0
     best_val_loss: float | None = None
     active_wandb_id: str | None = config.wandb_run_id
+    resumed_scaler_state: dict[str, Any] | None = None
     if config.resume:
-        payload = load_checkpoint(config.resume, raw_model, optimizer, scheduler, map_location="cpu")
+        payload = load_checkpoint(config.resume, raw_model, optimizer, scheduler, map_location=accelerator.device)
         step = int(payload.get("step", 0))
         best_val_loss = payload.get("best_val_loss")
         active_wandb_id = active_wandb_id or payload.get("wandb_run_id")
+        resumed_scaler_state = payload.get("scaler_state_dict")
         if accelerator.is_main_process:
             print(f"[resume] Resumed from {config.resume} at step {step}", flush=True)
 
+    if config.compile_model and hasattr(torch, "compile"):
+        raw_model = torch.compile(raw_model)
+
     model, optimizer, train_loader = accelerator.prepare(raw_model, optimizer, train_loader)
+    if resumed_scaler_state is not None and accelerator.scaler is not None:
+        accelerator.scaler.load_state_dict(resumed_scaler_state)
 
     if config.wandb_project:
         wandb_kwargs: dict[str, Any] = {
@@ -519,13 +548,36 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
             flush=True,
         )
 
-    def write_ckpt(filename: str, sync: bool = False) -> Path:
+    sync_threads: list[threading.Thread] = []
+
+    def write_ckpt(filename: str, sync: bool = False, wait_sync: bool = False) -> Path:
+        scaler_state = accelerator.scaler.state_dict() if accelerator.scaler is not None else None
         ckpt = save_checkpoint(
             output_dir / filename, accelerator.unwrap_model(model), optimizer, scheduler,
-            step, task_spec, intensity_stats, config, best_val_loss, active_wandb_id,
+            step, task_spec, intensity_stats, config, best_val_loss, active_wandb_id, scaler_state,
         )
-        if sync:
-            sync_checkpoint_remote(ckpt, output_dir, task_spec.name, step, config.hub_checkpoint_repo, config.kaggle_dataset_slug)
+        if sync and (config.hub_checkpoint_repo or config.kaggle_dataset_slug):
+            if wait_sync:
+                sync_checkpoint_remote(ckpt, output_dir, task_spec.name, step, config.hub_checkpoint_repo, config.kaggle_dataset_slug)
+            else:
+                # Stage a snapshot copy and upload asynchronously so training & DDP never stall.
+                staged = output_dir / f".upload_{filename}"
+                shutil.copy2(ckpt, staged)
+                cur_step = step
+
+                def run_upload() -> None:
+                    try:
+                        sync_checkpoint_remote(
+                            staged, output_dir, task_spec.name, cur_step,
+                            config.hub_checkpoint_repo, config.kaggle_dataset_slug,
+                            remote_name=filename,
+                        )
+                    finally:
+                        staged.unlink(missing_ok=True)
+
+                thread = threading.Thread(target=run_upload, name=f"ckpt-sync-{filename}", daemon=True)
+                thread.start()
+                sync_threads.append(thread)
         return ckpt
 
     scheduler.start()
@@ -534,32 +586,41 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
     last_save_time = session_start
     last_log_time = session_start
     save_interval_s = max(0.0, config.save_interval_minutes * 60.0)
-    batch_iter = iter_infinite(train_loader, dataset=train_ds, shuffle_seed=config.seed)
+    batch_iter = iter_infinite(train_loader)
     loss_history: list[dict[str, float]] = []
     val_table_rows: list[list[float]] = []
-    run_totals = [0.0, 0.0, 0.0]
+    run_totals = torch.zeros(3, device=accelerator.device, dtype=torch.float32)
     run_count = 0
 
     model.train()
     try:
-        while not should_stop_distributed(scheduler, accelerator, session_start, session_limit_s):
-            if config.max_steps is not None and step >= config.max_steps:
+        while True:
+            should_stop, synced_elapsed = sync_distributed_schedule(
+                scheduler, accelerator, session_start, session_limit_s
+            )
+            if should_stop or (config.max_steps is not None and step >= config.max_steps):
                 break
 
-            current_lrs = scheduler.step()
+            # Drive LR from rank-0's broadcast elapsed time so all DDP ranks stay identical.
+            synced_now = (
+                (scheduler.start_time + max(0.0, synced_elapsed - scheduler.elapsed_offset))
+                if scheduler.start_time is not None
+                else None
+            )
+            current_lrs = scheduler.step(now=synced_now)
             images, targets = next(batch_iter)
-            metrics = train_one_step(
+            loss_t, ce_t, dice_t = train_one_step(
                 model, images, targets, criterion, optimizer, accelerator, augmenter, config.grad_clip_norm, use_cl3d
             )
             step += 1
-            run_totals[0] += metrics["loss"]
-            run_totals[1] += metrics["ce"]
-            run_totals[2] += metrics["dice"]
+            run_totals[0] += loss_t
+            run_totals[1] += ce_t
+            run_totals[2] += dice_t
             run_count += 1
 
             if accelerator.is_main_process and config.log_interval > 0 and (step % config.log_interval == 0 or step == 1):
                 now_log = time.monotonic()
-                avg = [v / max(run_count, 1) for v in run_totals]
+                avg = (run_totals / float(max(run_count, 1))).cpu().tolist()
                 elapsed, progress = scheduler.elapsed_seconds(), scheduler.progress()
                 steps_per_sec = run_count / max(now_log - last_log_time, 1e-6)
                 vram_gb = torch.cuda.max_memory_allocated(accelerator.device) / (1024.0**3) if accelerator.device.type == "cuda" else 0.0
@@ -583,37 +644,45 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
                         },
                         step=step,
                     )
-                run_totals, run_count, last_log_time = [0.0, 0.0, 0.0], 0, now_log
+                run_totals.zero_()
+                run_count = 0
+                last_log_time = now_log
 
-            if accelerator.is_main_process and val_loader is not None and config.eval_interval_steps > 0 and step % config.eval_interval_steps == 0:
-                val_m = evaluate_val_loss(accelerator.unwrap_model(model), val_loader, criterion, accelerator, config.val_steps, use_cl3d)
-                print(f"[val   {step:6d}] val_loss={val_m['val_loss']:.4f} val_ce={val_m['val_ce']:.4f} val_dice={val_m['val_dice']:.4f}", flush=True)
-                val_table_rows.append([float(step), float(scheduler.elapsed_seconds()), val_m["val_loss"], val_m["val_ce"], val_m["val_dice"]])
-                if config.wandb_project:
-                    accelerator.log({"val/loss": val_m["val_loss"], "val/ce": val_m["val_ce"], "val/dice": val_m["val_dice"]}, step=step)
-                    try:
-                        import wandb
+            if val_loader is not None and config.eval_interval_steps > 0 and step % config.eval_interval_steps == 0:
+                if accelerator.is_main_process:
+                    val_m = evaluate_val_loss(
+                        accelerator.unwrap_model(model), val_loader, criterion, accelerator, config.val_steps, use_cl3d
+                    )
+                    print(f"[val   {step:6d}] val_loss={val_m['val_loss']:.4f} val_ce={val_m['val_ce']:.4f} val_dice={val_m['val_dice']:.4f}", flush=True)
+                    val_table_rows.append([float(step), float(scheduler.elapsed_seconds()), val_m["val_loss"], val_m["val_ce"], val_m["val_dice"]])
+                    if config.wandb_project:
+                        accelerator.log({"val/loss": val_m["val_loss"], "val/ce": val_m["val_ce"], "val/dice": val_m["val_dice"]}, step=step)
+                        try:
+                            import wandb
 
-                        if wandb.run is not None:
-                            wandb.log(
-                                {"eval/validation_history": wandb.Table(columns=["step", "elapsed_s", "val_loss", "val_ce", "val_dice"], data=val_table_rows)},
-                                step=step,
-                            )
-                    except ImportError:
-                        pass
-                if best_val_loss is None or val_m["val_loss"] < best_val_loss:
-                    best_val_loss = val_m["val_loss"]
-                    write_ckpt("best.pt", sync=True)
+                            if wandb.run is not None:
+                                wandb.log(
+                                    {"eval/validation_history": wandb.Table(columns=["step", "elapsed_s", "val_loss", "val_ce", "val_dice"], data=val_table_rows)},
+                                    step=step,
+                                )
+                        except ImportError:
+                            pass
+                    if best_val_loss is None or val_m["val_loss"] < best_val_loss:
+                        best_val_loss = val_m["val_loss"]
+                        write_ckpt("best.pt", sync=True, wait_sync=False)
+                accelerator.wait_for_everyone()
 
             if accelerator.is_main_process and save_interval_s > 0.0 and (time.monotonic() - last_save_time) >= save_interval_s:
-                write_ckpt("latest.pt", sync=True)
+                write_ckpt("latest.pt", sync=True, wait_sync=False)
                 last_save_time = time.monotonic()
 
         accelerator.wait_for_everyone()
         final_ckpt = output_dir / "final.pt"
         if accelerator.is_main_process:
+            for thread in sync_threads:
+                thread.join(timeout=120.0)
             final_ckpt = write_ckpt("final.pt", sync=False)
-            write_ckpt("latest.pt", sync=True)
+            write_ckpt("latest.pt", sync=True, wait_sync=True)
             if config.wandb_project and val_table_rows:
                 try:
                     import wandb

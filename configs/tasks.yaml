@@ -26,9 +26,10 @@ tasks:
     window_size: [160, 160, 160]
     step_size: 0.8
     min_volume_mm3: 337.5
-    clip_bounds: [-1000.0, 1000.0]
-    mean: 0.0
-    std: 1.0
+    # Foreground intensity stats (p0.5, p99.5, mean, std) are computed from the training split.
+    clip_bounds: null
+    mean: null
+    std: null
     # Weak organs receive 2x foreground sampling weight in run 2/3 curriculum.
     weak_organs:
       - gallbladder
@@ -133,9 +134,10 @@ tasks:
     window_size: [160, 160, 160]
     step_size: 0.8
     min_volume_mm3: 0.0
-    clip_bounds: [-1000.0, 1000.0]
-    mean: 0.0
-    std: 1.0
+    # Foreground intensity stats (p0.5, p99.5, mean, std) are computed from the training split.
+    clip_bounds: null
+    mean: null
+    std: null
     # L6 appears in only 1 official test scan; excluded from the 25-structure mean.
     eval_exclude:
       - vertebrae_L6
@@ -221,9 +223,10 @@ tasks:
     window_size: [160, 160, 160]
     step_size: 0.8
     min_volume_mm3: 0.0
-    clip_bounds: [-1000.0, 1000.0]
-    mean: 0.0
-    std: 1.0
+    # Foreground intensity stats (p0.5, p99.5, mean, std) are computed from the training split.
+    clip_bounds: null
+    mean: null
+    std: null
     weak_organs: []
     sampling_weights: {}
     label_map:

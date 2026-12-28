@@ -11,14 +11,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from monai.transforms import (
-    ClassesToIndicesd,
-    Compose,
-    RandCropByLabelClassesd,
-    RandSpatialCropd,
-    ScaleIntensityRanged,
-    SpatialPadd,
-)
 from pydantic import BaseModel, Field, field_validator
 from torch.utils.data import DataLoader, Dataset
 
@@ -29,6 +21,7 @@ DEFAULT_FG_PROB: float = 0.5
 DEFAULT_VAL_HOLDOUT: int = 20
 DEFAULT_SPLIT_SEED: int = 42
 DEFAULT_CLIP_BOUNDS: tuple[float, float] = (-1000.0, 1000.0)
+DEFAULT_MAX_COORDS_PER_CLASS: int = 4096
 
 
 def load_tasks_yaml(config_path: str | Path) -> dict[str, Any]:
@@ -54,9 +47,9 @@ class TaskSpec(BaseModel):
     sampling_weights: dict[int, float] = Field(default_factory=dict)
     spacing: float = 1.5
     patch_size: tuple[int, int, int] = DEFAULT_PATCH_SIZE
-    clip_bounds: tuple[float, float] = DEFAULT_CLIP_BOUNDS
-    mean: float = 0.0
-    std: float = 1.0
+    clip_bounds: tuple[float, float] | None = None
+    mean: float | None = None
+    std: float | None = None
     min_volume_mm3: float = 0.0
     eval_exclude: list[str] = Field(default_factory=list)
 
@@ -96,6 +89,7 @@ class CaseRecord:
     image_path: Path
     label_path: Path | None = None
     seg_dir: Path | None = None
+    coords_path: Path | None = None
     split: str = "train"
 
 
@@ -139,6 +133,7 @@ def discover_totalseg_cases(
         if image_path is None:
             continue
         label_path = find_case_file(entry, ("label.nii.gz", "label.nii", "seg.nii.gz", "label.npy", "mask.npy"))
+        coords_path = find_case_file(entry, ("fg_coords.npz",))
         seg_dir = entry / "segmentations"
         raw_split = meta_splits.get(entry.name, "train")
         all_records.append(
@@ -147,6 +142,7 @@ def discover_totalseg_cases(
                 image_path=image_path,
                 label_path=label_path,
                 seg_dir=seg_dir if seg_dir.is_dir() else None,
+                coords_path=coords_path,
                 split="train" if raw_split == "val" else raw_split,
             )
         )
@@ -173,15 +169,18 @@ def discover_totalseg_cases(
     return pools[split]
 
 
-def load_array_zyx(path: Path, dtype: np.dtype) -> np.ndarray:
+def load_array_zyx(path: Path, dtype: np.dtype | None = None) -> np.ndarray:
     """Load a 3D volume as canonical RAS (Z, Y, X) from .npy/.npz or medical image formats."""
     suffix = path.suffix.lower()
     if suffix == ".npy":
-        return np.asarray(np.load(path), dtype=dtype)
+        arr = np.load(path)
+        return arr if dtype is None else np.asarray(arr, dtype=dtype)
     if suffix == ".npz":
         with np.load(path) as data:
-            return np.asarray(data[data.files[0]], dtype=dtype)
-    return np.asarray(read_volume(path).array, dtype=dtype)
+            arr = data[data.files[0]]
+            return arr if dtype is None else np.asarray(arr, dtype=dtype)
+    arr = read_volume(path).array
+    return arr if dtype is None else np.asarray(arr, dtype=dtype)
 
 
 def load_case_label(
@@ -214,6 +213,51 @@ def load_case_label(
         return combined
 
     raise FileNotFoundError(f"No label file or segmentations/ directory found for case {record.case_id}")
+
+
+def extract_class_coords(
+    label_zyx: np.ndarray,
+    num_classes: int,
+    max_per_class: int = DEFAULT_MAX_COORDS_PER_CLASS,
+    rng: np.random.Generator | None = None,
+) -> dict[int, np.ndarray]:
+    """Collect up to ``max_per_class`` ``(z, y, x)`` coordinates per present foreground class in one pass."""
+    nz = np.flatnonzero(label_zyx > 0)
+    if nz.size == 0:
+        return {}
+    vals = label_zyx.ravel()[nz]
+    order = np.argsort(vals, kind="mergesort")
+    sorted_vals = vals[order]
+    sorted_nz = nz[order]
+    unique_cls, start_idx = np.unique(sorted_vals, return_index=True)
+    end_idx = np.append(start_idx[1:], sorted_vals.size)
+
+    gen = rng if rng is not None else np.random.default_rng(0)
+    shape = label_zyx.shape
+    coords_by_class: dict[int, np.ndarray] = {}
+    for cls_id, s, e in zip(unique_cls, start_idx, end_idx):
+        cid = int(cls_id)
+        if cid < 1 or cid >= num_classes:
+            continue
+        flat_idx = sorted_nz[s:e]
+        if flat_idx.size > max_per_class:
+            flat_idx = flat_idx[gen.choice(flat_idx.size, size=max_per_class, replace=False)]
+        zz, yy, xx = np.unravel_index(flat_idx, shape)
+        coords_by_class[cid] = np.stack((zz, yy, xx), axis=1).astype(np.int16)
+    return coords_by_class
+
+
+def load_precomputed_coords(coords_path: Path, num_classes: int) -> dict[int, np.ndarray]:
+    """Load pre-extracted per-class foreground coordinates from ``fg_coords.npz``."""
+    coords: dict[int, np.ndarray] = {}
+    with np.load(coords_path) as data:
+        for key in data.files:
+            cid = int(key.removeprefix("c"))
+            if 1 <= cid < num_classes:
+                arr = data[key]
+                if arr.ndim == 2 and arr.shape[0] > 0:
+                    coords[cid] = arr
+    return coords
 
 
 def compute_intensity_stats(
@@ -257,12 +301,52 @@ def compute_intensity_stats(
 
 
 def build_fg_class_ratios(num_classes: int, class_weights: dict[int, float] | None) -> list[float]:
-    """Return per-class ratios with background=0 so MONAI samples strictly over present foreground classes."""
+    """Return per-class ratios with background=0 so sampling is strictly over present foreground classes."""
     return [0.0, *(max(0.0, float(class_weights.get(c, 1.0))) if class_weights else 1.0 for c in range(1, num_classes))]
 
 
+def crop_and_pad_patch(
+    image: np.ndarray,
+    label: np.ndarray,
+    starts: tuple[int, int, int],
+    patch_size: tuple[int, int, int],
+    air_fill: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Slice a patch from ``(Z, Y, X)`` volumes and symmetrically pad short axes with air / background."""
+    d, h, w = image.shape
+    pd, ph, pw = patch_size
+    z0, y0, x0 = starts
+    z1 = min(d, z0 + pd)
+    y1 = min(h, y0 + ph)
+    x1 = min(w, x0 + pw)
+
+    img_slice = np.array(image[z0:z1, y0:y1, x0:x1], dtype=np.float32, copy=True)
+    lbl_slice = np.array(label[z0:z1, y0:y1, x0:x1], dtype=np.int64, copy=True)
+
+    sd, sh, sw = img_slice.shape
+    if sd == pd and sh == ph and sw == pw:
+        return img_slice, lbl_slice
+
+    pad_d = pd - sd
+    pad_h = ph - sh
+    pad_w = pw - sw
+    pad_width = (
+        (pad_d // 2, pad_d - pad_d // 2),
+        (pad_h // 2, pad_h - pad_h // 2),
+        (pad_w // 2, pad_w - pad_w // 2),
+    )
+    img_padded = np.pad(img_slice, pad_width, mode="constant", constant_values=float(air_fill))
+    lbl_padded = np.pad(lbl_slice, pad_width, mode="constant", constant_values=0)
+    return img_padded, lbl_padded
+
+
 class TotalSegmentatorDataset(Dataset):
-    """PyTorch Dataset for TotalSegmentator v3 3D CT patch training backed by MONAI transforms."""
+    """Fast crop-first PyTorch Dataset for TotalSegmentator v3 3D CT patch training.
+
+    Uses memory-mapped ``.npy`` files and precomputed ``fg_coords.npz`` when available,
+    pads short axes with physical air (``clip_bounds[0]``) rather than standardized ``0.0``,
+    and normalizes only the extracted ``128^3`` patch.
+    """
 
     def __init__(
         self,
@@ -285,89 +369,139 @@ class TotalSegmentatorDataset(Dataset):
             raise ValueError("TotalSegmentatorDataset requires at least one case.")
         self.cases = list(cases)
         self.task_spec = task_spec
-        self.patch_size = patch_size if patch_size is not None else task_spec.patch_size
+        self.patch_size = tuple(int(v) for v in (patch_size if patch_size is not None else task_spec.patch_size))
         self.fg_prob = float(fg_prob)
         self.normalize = bool(normalize)
-        self.clip_bounds = clip_bounds if clip_bounds is not None else task_spec.clip_bounds
-        self.mean = float(task_spec.mean if mean is None else mean)
-        self.std = float(task_spec.std if std is None else std) or 1.0
+        resolved_clip = clip_bounds if clip_bounds is not None else task_spec.clip_bounds
+        resolved_mean = task_spec.mean if mean is None else mean
+        resolved_std = task_spec.std if std is None else std
+        if self.normalize and (resolved_clip is None or resolved_mean is None or resolved_std is None):
+            raise ValueError(
+                f"Intensity statistics (clip_bounds, mean, std) are required when normalize=True for task '{task_spec.name}'. "
+                "Compute them from the training split via compute_intensity_stats() or pass them explicitly."
+            )
+        self.clip_bounds = (
+            (float(resolved_clip[0]), float(resolved_clip[1]))
+            if resolved_clip is not None
+            else DEFAULT_CLIP_BOUNDS
+        )
+        self.mean = float(resolved_mean) if resolved_mean is not None else 0.0
+        self.std = float(resolved_std) if resolved_std is not None else 1.0
+        if self.std <= 0.0:
+            raise ValueError(f"Intensity std must be positive, got {self.std}.")
         self.cache_in_memory = bool(cache_in_memory)
         self.cache_max_items = int(cache_max_items)
         self.patches_per_case = max(1, int(patches_per_case))
         self.samples_per_epoch = samples_per_epoch
         self.seed = int(seed)
         self.rng = np.random.default_rng(seed)
-        self.volume_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self.volume_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]]] = OrderedDict()
 
         weights = dict(task_spec.sampling_weights) if (use_weak_organ_weights and task_spec.sampling_weights) else None
-        fg_ratios = build_fg_class_ratios(task_spec.num_classes, weights)
+        self.fg_ratios = build_fg_class_ratios(task_spec.num_classes, weights)
 
-        prep_steps: list[Any] = []
-        if self.normalize:
-            low, high = float(self.clip_bounds[0]), float(self.clip_bounds[1])
-            prep_steps.append(
-                ScaleIntensityRanged(
-                    keys="image",
-                    a_min=low,
-                    a_max=high,
-                    b_min=(low - self.mean) / self.std,
-                    b_max=(high - self.mean) / self.std,
-                    clip=True,
-                )
-            )
-        prep_steps.append(SpatialPadd(keys=["image", "label"], spatial_size=self.patch_size, mode="constant"))
-        prep_steps.append(
-            ClassesToIndicesd(keys="label", num_classes=task_spec.num_classes, max_samples_per_class=10_000)
-        )
-        self.prep_transform = Compose(prep_steps)
-        self.fg_crop = RandCropByLabelClassesd(
-            keys=["image", "label"],
-            label_key="label",
-            indices_key="label_cls_indices",
-            spatial_size=self.patch_size,
-            ratios=fg_ratios,
-            num_classes=task_spec.num_classes,
-            num_samples=1,
-            allow_smaller=True,
-            warn=False,
-        )
-        self.fg_crop.set_random_state(seed=seed)
-        self.random_crop = RandSpatialCropd(keys=["image", "label"], roi_size=self.patch_size, random_size=False)
-        self.random_crop.set_random_state(seed=seed + 1)
-
-    def reshuffle(self, epoch: int) -> None:
-        """Deterministically shuffle case order across all DDP ranks for the given epoch."""
-        random.Random(self.seed + epoch).shuffle(self.cases)
+    def set_rng_seed(self, seed: int) -> None:
+        """Reset per-worker NumPy RNG deterministically."""
+        self.rng = np.random.default_rng(int(seed))
 
     def __len__(self) -> int:
         if self.samples_per_epoch is not None:
             return int(self.samples_per_epoch)
         return len(self.cases) * self.patches_per_case
 
-    def load_case_data(self, record: CaseRecord) -> dict[str, Any]:
-        if record.case_id in self.volume_cache:
+    def load_case_data(self, record: CaseRecord) -> tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]]:
+        cached = self.volume_cache.get(record.case_id)
+        if cached is not None:
             self.volume_cache.move_to_end(record.case_id)
-            return self.volume_cache[record.case_id]
-        image = load_array_zyx(record.image_path, dtype=np.float32)
-        label = load_case_label(record, self.task_spec, image.shape)
-        item = self.prep_transform({"image": image[None], "label": label[None]})
+            return cached
+
+        # Fast path: memory-map packed .npy volumes (OS page cache shares them across workers).
+        use_mmap = (
+            not self.cache_in_memory
+            and record.image_path.suffix.lower() == ".npy"
+            and record.label_path is not None
+            and record.label_path.suffix.lower() == ".npy"
+            and record.label_path.is_file()
+        )
+        if use_mmap:
+            image = np.load(record.image_path, mmap_mode="r")
+            label = np.load(record.label_path, mmap_mode="r")
+        else:
+            image = load_array_zyx(record.image_path, dtype=None)
+            label = load_case_label(record, self.task_spec, image.shape)
+
+        if record.coords_path is not None and record.coords_path.is_file():
+            fg_coords = load_precomputed_coords(record.coords_path, self.task_spec.num_classes)
+        else:
+            fg_coords = extract_class_coords(
+                np.asarray(label), self.task_spec.num_classes, DEFAULT_MAX_COORDS_PER_CLASS, rng=self.rng
+            )
+
+        entry = (image, label, fg_coords)
         if self.cache_in_memory or self.cache_max_items > 0:
-            self.volume_cache[record.case_id] = item
+            self.volume_cache[record.case_id] = entry
             if not self.cache_in_memory and len(self.volume_cache) > self.cache_max_items:
                 self.volume_cache.popitem(last=False)
-        return item
+        return entry
+
+    def sample_crop_starts(
+        self, shape: tuple[int, int, int], fg_coords: dict[int, np.ndarray]
+    ) -> tuple[int, int, int]:
+        pd, ph, pw = self.patch_size
+        max_z = max(0, shape[0] - pd)
+        max_y = max(0, shape[1] - ph)
+        max_x = max(0, shape[2] - pw)
+
+        if fg_coords and float(self.rng.random()) < self.fg_prob:
+            present_classes = list(fg_coords.keys())
+            weights = np.asarray([self.fg_ratios[c] for c in present_classes], dtype=np.float64)
+            weight_sum = float(weights.sum())
+            probs = (weights / weight_sum) if weight_sum > 0.0 else None
+            chosen_cls = int(present_classes[int(self.rng.choice(len(present_classes), p=probs))])
+            cls_pts = fg_coords[chosen_cls]
+            cz, cy, cx = (int(v) for v in cls_pts[int(self.rng.integers(0, cls_pts.shape[0]))])
+            # Center near chosen voxel (random jitter within +/- patch/4 keeps chosen voxel inside patch).
+            jz = int(self.rng.integers(-pd // 4, pd // 4 + 1))
+            jy = int(self.rng.integers(-ph // 4, ph // 4 + 1))
+            jx = int(self.rng.integers(-pw // 4, pw // 4 + 1))
+            z0 = max(0, min(max_z, cz - pd // 2 + jz))
+            y0 = max(0, min(max_y, cy - ph // 2 + jy))
+            x0 = max(0, min(max_x, cx - pw // 2 + jx))
+            return (z0, y0, x0)
+
+        z0 = int(self.rng.integers(0, max_z + 1)) if max_z > 0 else 0
+        y0 = int(self.rng.integers(0, max_y + 1)) if max_y > 0 else 0
+        x0 = int(self.rng.integers(0, max_x + 1)) if max_x > 0 else 0
+        return (z0, y0, x0)
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
-        case_idx = (index // self.patches_per_case) % len(self.cases)
-        item = self.load_case_data(self.cases[case_idx])
-        has_fg = any(len(cls_idx) > 0 for cls_idx in item["label_cls_indices"][1:])
-        if has_fg and float(self.rng.random()) < self.fg_prob:
-            cropped = self.fg_crop(item)[0]
-        else:
-            cropped = self.random_crop(item)
-        img = torch.as_tensor(np.ascontiguousarray(cropped["image"]), dtype=torch.float32)
-        lbl = torch.as_tensor(np.ascontiguousarray(cropped["label"]), dtype=torch.long).squeeze(0)
-        return img, lbl
+        # Interleave cases across indices so consecutive batches always span distinct patients.
+        case_idx = index % len(self.cases)
+        image, label, fg_coords = self.load_case_data(self.cases[case_idx])
+        starts = self.sample_crop_starts(image.shape, fg_coords)
+        low, high = self.clip_bounds
+        img_patch, lbl_patch = crop_and_pad_patch(image, label, starts, self.patch_size, air_fill=low)
+
+        if self.normalize:
+            np.clip(img_patch, low, high, out=img_patch)
+            img_patch -= self.mean
+            img_patch /= self.std
+
+        img_tensor = torch.from_numpy(np.ascontiguousarray(img_patch, dtype=np.float32)).unsqueeze(0)
+        lbl_tensor = torch.from_numpy(np.ascontiguousarray(lbl_patch, dtype=np.int64))
+        return img_tensor, lbl_tensor
+
+
+def seed_dataloader_worker(worker_id: int) -> None:
+    """Initialize distinct RNG streams for each forked DataLoader worker."""
+    info = torch.utils.data.get_worker_info()
+    if info is None:
+        return
+    worker_seed = int(torch.initial_seed() % (2**32))
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
+    if isinstance(info.dataset, TotalSegmentatorDataset):
+        info.dataset.set_rng_seed(worker_seed + worker_id * 1009)
 
 
 def build_dataloader(
@@ -390,6 +524,7 @@ def build_dataloader(
     }
     if num_workers > 0:
         kwargs["persistent_workers"] = True if persistent_workers is None else bool(persistent_workers)
+        kwargs["worker_init_fn"] = seed_dataloader_worker
         if prefetch_factor is not None:
             kwargs["prefetch_factor"] = int(prefetch_factor)
     return DataLoader(dataset, **kwargs)
@@ -399,6 +534,7 @@ __all__ = [
     "CaseRecord",
     "DEFAULT_CLIP_BOUNDS",
     "DEFAULT_FG_PROB",
+    "DEFAULT_MAX_COORDS_PER_CLASS",
     "DEFAULT_PATCH_SIZE",
     "DEFAULT_SPLIT_SEED",
     "DEFAULT_VAL_HOLDOUT",
@@ -407,9 +543,13 @@ __all__ = [
     "build_dataloader",
     "build_fg_class_ratios",
     "compute_intensity_stats",
+    "crop_and_pad_patch",
     "discover_totalseg_cases",
+    "extract_class_coords",
     "load_case_label",
+    "load_precomputed_coords",
     "load_task_spec",
     "load_tasks_yaml",
     "read_totalseg_meta",
+    "seed_dataloader_worker",
 ]

@@ -19,7 +19,7 @@ from fennecseg.model import (
 CONFIG_FILENAME = "model.json"
 MODEL_FILENAME = "model.safetensors"
 DEFAULT_CACHE_ENV = "FENNECSEG_CACHE_DIR"
-DEFAULT_HF_REPO_ID = "fennecseg/fennecseg-models"
+DEFAULT_HF_REPO_ID = "amine0110/fennecseg"
 
 DEFAULT_MODEL_VERSIONS: dict[str, str] = {
     "abdomen14": "0.3.0",
@@ -267,6 +267,8 @@ def load_package(
     cache_dir: str | Path | None = None,
     repo_id: str = DEFAULT_HF_REPO_ID,
     local_files_only: bool = False,
+    channels_last_3d: bool = False,
+    compile_model: bool = False,
 ) -> LoadedModel:
     """Load a FennecSeg model package (weights + metadata) ready for inference."""
     from safetensors.torch import load_file
@@ -277,4 +279,8 @@ def load_package(
     model.load_state_dict(load_file(str(package_dir / MODEL_FILENAME), device="cpu"), strict=True)
     target_device = resolve_device(device)
     model.to(target_device).eval()
+    if channels_last_3d and target_device.type == "cuda":
+        model = model.to(memory_format=torch.channels_last_3d)
+    if compile_model and hasattr(torch, "compile"):
+        model = torch.compile(model, mode="reduce-overhead")
     return LoadedModel(model=model, metadata=metadata, package_dir=package_dir, device=target_device)
