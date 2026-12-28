@@ -15,4 +15,4 @@ scripts/.kaggle_proxy_url
 *.pth
 *.safetensors
 *.DS_Store
-papers/
+/papers/
