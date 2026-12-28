@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""End-to-end Kaggle T4x2 overnight runner: pull data, load secrets, auto-resume from HF, train with W&B."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Annotated
+
+import typer
+
+from scripts.pull_totalseg_v3 import ZENODO_RECORD_ID, cmd_pull
+from training.dataset import compute_intensity_stats, discover_totalseg_cases, load_task_spec
+from training.train import DEFAULT_TASKS_YAML, load_kaggle_secrets_if_available
+
+app = typer.Typer(help="Run end-to-end TotalSegmentator v3 pull + FennecSeg DDP training on Kaggle.")
+
+
+def try_download_hf_resume(hub_repo: str, task: str, output_dir: Path) -> Path | None:
+    """Download <task>/latest.pt from HF Hub if present so multi-session training auto-resumes."""
+    from huggingface_hub import hf_hub_download
+
+    target = output_dir / "latest.pt"
+    if target.is_file():
+        print(f"[resume] Found local checkpoint: {target}", flush=True)
+        return target
+    try:
+        downloaded = hf_hub_download(
+            repo_id=hub_repo,
+            filename=f"{task}/latest.pt",
+            repo_type="model",
+            local_dir=str(output_dir / "hf_resume"),
+        )
+        src = Path(downloaded)
+        if src.is_file():
+            output_dir.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(src.read_bytes())
+            print(f"[resume] Downloaded {task}/latest.pt from {hub_repo} -> {target}", flush=True)
+            return target
+    except Exception as exc:
+        print(f"[resume] No existing {task}/latest.pt on {hub_repo} ({exc}); starting fresh.", flush=True)
+    return None
+
+
+@app.command("run")
+def cmd_run(
+    task: Annotated[str, typer.Option("--task", help="FennecSeg task name (abdomen14, spine26, thorax7).")] = "abdomen14",
+    dest_root: Annotated[Path, typer.Option("--dest-root", help="Root dir in /tmp for TotalSegmentator v3.")] = Path("/tmp/totalseg_v3"),
+    output_dir: Annotated[Path, typer.Option("--output-dir", help="Checkpoint and log output directory.")] = Path("/kaggle/working/runs/abdomen14"),
+    budget_hours: Annotated[float, typer.Option("--budget-hours", help="Total poly-LR wall-clock budget in hours.")] = 4.5,
+    session_hours: Annotated[float, typer.Option("--session-hours", help="Soft wall-clock stop limit for this Kaggle session.")] = 10.5,
+    batch_size: Annotated[int, typer.Option("--batch-size", help="Per-GPU batch size.")] = 2,
+    initial_lr: Annotated[float, typer.Option("--initial-lr", help="Initial SGD learning rate.")] = 0.014,
+    num_workers: Annotated[int, typer.Option("--num-workers", help="DataLoader workers per rank.")] = 2,
+    cache_max_items: Annotated[int, typer.Option("--cache-max-items", help="Max cached volumes per worker.")] = 16,
+    log_interval: Annotated[int, typer.Option("--log-interval", help="Steps between train logs.")] = 25,
+    eval_interval_steps: Annotated[int, typer.Option("--eval-interval-steps", help="Steps between validation runs.")] = 250,
+    val_steps: Annotated[int, typer.Option("--val-steps", help="Validation batches per evaluation.")] = 10,
+    save_interval_minutes: Annotated[float, typer.Option("--save-interval-minutes", help="Minutes between HF checkpoint syncs.")] = 20.0,
+    hub_checkpoint_repo: Annotated[str, typer.Option("--hub-checkpoint-repo", help="Private HF Hub repo for checkpoints.")] = "ChrisOlande/fennecseg-ckpts",
+    wandb_project: Annotated[str, typer.Option("--wandb-project", help="W&B project name.")] = "fennecseg",
+    wandb_entity: Annotated[str | None, typer.Option("--wandb-entity", help="W&B entity (None = API key default entity).")] = None,
+    wandb_run_name: Annotated[str | None, typer.Option("--wandb-run-name", help="Optional W&B run name.")] = None,
+    num_processes: Annotated[int, typer.Option("--num-processes", help="Number of GPUs for Accelerate DDP.")] = 2,
+    pack_workers: Annotated[int, typer.Option("--pack-workers", help="CPU workers for .npy pre-packing.")] = 2,
+    auto_resume: Annotated[bool, typer.Option("--auto-resume/--no-auto-resume", help="Resume from HF latest.pt if present.")] = True,
+    use_weak_organ_weights: Annotated[bool, typer.Option("--use-weak-organ-weights/--no-use-weak-organ-weights")] = False,
+    loss_present_only: Annotated[bool, typer.Option("--loss-present-only/--no-loss-present-only")] = True,
+    max_steps: Annotated[int | None, typer.Option("--max-steps", help="Optional hard step cap (useful for smoke tests).")] = None,
+    skip_pull: Annotated[bool, typer.Option("--skip-pull", help="Skip dataset pull/pack step if already prepared.")] = False,
+) -> None:
+    """Prepare TotalSegmentator v3.0.0 data and run DDP training with HF checkpoints and W&B tracking."""
+    load_kaggle_secrets_if_available()
+    hf_ok = bool(os.environ.get("HF_TOKEN"))
+    wandb_ok = bool(os.environ.get("WANDB_API_KEY"))
+    print(f"[secrets] HF_TOKEN={'set' if hf_ok else 'MISSING'} WANDB_API_KEY={'set' if wandb_ok else 'MISSING'}", flush=True)
+
+    packed_dir = dest_root / f"packed_{task}"
+    raw_dir = dest_root / "raw"
+    if not skip_pull and not raw_dir.is_dir() and not packed_dir.is_dir():
+        cmd_pull(
+            dest_root=dest_root,
+            tasks=task,
+            config_path=DEFAULT_TASKS_YAML,
+            pack_task=None,
+            workers=pack_workers,
+            prefer_mirror=True,
+            keep_zip=False,
+            record_id=ZENODO_RECORD_ID,
+        )
+
+    data_root = packed_dir if (packed_dir / "intensity_stats.json").is_file() else raw_dir
+    stats_path = output_dir / "intensity_stats.json"
+    if not stats_path.is_file():
+        packed_stats = packed_dir / "intensity_stats.json"
+        if packed_stats.is_file():
+            stats_path = packed_stats
+        else:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            print(f"[stats] Computing foreground intensity stats on train split -> {stats_path}", flush=True)
+            task_spec = load_task_spec(DEFAULT_TASKS_YAML, task)
+            train_cases = discover_totalseg_cases(data_root, split="train")
+            compute_intensity_stats(train_cases, task_spec, max_cases=300, save_path=stats_path)
+            print(f"[stats] Saved {stats_path}", flush=True)
+
+    resume_ckpt: Path | None = None
+    if auto_resume and hub_checkpoint_repo and hf_ok:
+        resume_ckpt = try_download_hf_resume(hub_checkpoint_repo, task, output_dir)
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "accelerate.commands.launch",
+        f"--num_processes={num_processes}",
+        "--mixed_precision=fp16",
+        "-m",
+        "training.train",
+        "--data-root",
+        str(data_root),
+        "--output-dir",
+        str(output_dir),
+        "--task",
+        task,
+        "--budget-hours",
+        str(budget_hours),
+        "--session-hours",
+        str(session_hours),
+        "--batch-size",
+        str(batch_size),
+        "--initial-lr",
+        str(initial_lr),
+        "--num-workers",
+        str(num_workers),
+        "--cache-max-items",
+        str(cache_max_items),
+        "--log-interval",
+        str(log_interval),
+        "--eval-interval-steps",
+        str(eval_interval_steps),
+        "--val-steps",
+        str(val_steps),
+        "--save-interval-minutes",
+        str(save_interval_minutes),
+        "--hub-checkpoint-repo",
+        hub_checkpoint_repo,
+        "--wandb-project",
+        wandb_project,
+        "--use-weak-organ-weights" if use_weak_organ_weights else "--no-use-weak-organ-weights",
+        "--loss-present-only" if loss_present_only else "--no-loss-present-only",
+    ]
+    if stats_path.is_file():
+        cmd.extend(["--stats-path", str(stats_path)])
+    if wandb_entity:
+        cmd.extend(["--wandb-entity", wandb_entity])
+    if wandb_run_name:
+        cmd.extend(["--wandb-run-name", wandb_run_name])
+    if resume_ckpt is not None:
+        cmd.extend(["--resume", str(resume_ckpt)])
+    if max_steps is not None:
+        cmd.extend(["--max-steps", str(max_steps)])
+
+    tmp_dir = output_dir.parent / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env.setdefault("NCCL_IB_DISABLE", "1")
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    env.setdefault("OMP_NUM_THREADS", "2")
+    env.setdefault("TMPDIR", str(tmp_dir))
+    env.setdefault("WANDB_DIR", str(output_dir / "wandb"))
+    env.setdefault("HF_HOME", str(output_dir.parent / "hf_cache"))
+
+    print("[launch]", " ".join(cmd), flush=True)
+    result = subprocess.run(cmd, env=env, check=False)
+    if result.returncode != 0:
+        raise typer.Exit(code=result.returncode)
+
+
+if __name__ == "__main__":
+    app()

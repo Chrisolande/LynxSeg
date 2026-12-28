@@ -101,10 +101,13 @@ class CaseRecord:
 
 def read_totalseg_meta(meta_path: Path) -> dict[str, str]:
     """Read TotalSegmentator meta.csv mapping image_id -> split ('train'/'val'/'test')."""
-    text = meta_path.read_text(encoding="utf-8")
-    delimiter = ";" if ";" in text.splitlines()[0] else ","
+    text = meta_path.read_text(encoding="utf-8-sig")
+    lines = text.splitlines()
+    if not lines:
+        return {}
+    delimiter = ";" if ";" in lines[0] else ","
     mapping: dict[str, str] = {}
-    for row in csv.DictReader(text.splitlines(), delimiter=delimiter):
+    for row in csv.DictReader(lines, delimiter=delimiter):
         case_id = (row.get("image_id") or row.get("case_id") or "").strip()
         if case_id:
             mapping[case_id] = (row.get("split") or "train").strip().lower()

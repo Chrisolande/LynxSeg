@@ -629,6 +629,39 @@ def test_accelerate_training_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert [c.case_id for c in s1] == ["c1", "c3"]
 
 
+def test_kaggle_runner_keepalive_and_pull_selective(tmp_path: Path) -> None:
+    import zipfile
+
+    import scripts.kaggle_runner as kr
+    from scripts.pull_totalseg_v3 import extract_zip_selective, resolve_required_structures
+
+    assert kr.DEFAULT_KEEPALIVE_INTERVAL_SEC == 900
+
+    structs = resolve_required_structures(TASKS_YAML, "abdomen14")
+    assert structs is not None and len(structs) == 14 and "spleen" in structs
+    assert resolve_required_structures(TASKS_YAML, "all") is None
+
+    # Verify selective extraction extracts meta.csv, ct.nii.gz, and required masks only.
+    zpath = tmp_path / "mini.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("Totalseg/meta.csv", "image_id;split\ns0001;train\n")
+        zf.writestr("Totalseg/s0001/ct.nii.gz", b"ctbytes")
+        zf.writestr("Totalseg/s0001/segmentations/spleen.nii.gz", b"spleenbytes")
+        zf.writestr("Totalseg/s0001/segmentations/heart.nii.gz", b"heartbytes")
+    out = extract_zip_selective(zpath, tmp_path / "raw", required_structures=structs)
+    assert (out / "meta.csv").is_file()
+    assert (out / "s0001" / "ct.nii.gz").is_file()
+    assert (out / "s0001" / "segmentations" / "spleen.nii.gz").is_file()
+    assert not (out / "s0001" / "segmentations" / "heart.nii.gz").exists()
+
+    # Verify UTF-8 BOM in TotalSegmentator v3 meta.csv is stripped properly.
+    meta_bom = tmp_path / "meta_bom.csv"
+    meta_bom.write_text("\ufeffimage_id;age;split\ns0001;50;train\ns0002;60;test\n", encoding="utf-8")
+    from training.dataset import read_totalseg_meta
+
+    assert read_totalseg_meta(meta_bom) == {"s0001": "train", "s0002": "test"}
+
+
 def test_tost_equivalence_helper() -> None:
     rng = np.random.default_rng(42)
     diffs = rng.normal(0.0, 0.002, size=50)

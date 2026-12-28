@@ -568,6 +568,16 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
                 val_table_rows.append([float(step), float(scheduler.elapsed_seconds()), val_m["val_loss"], val_m["val_ce"], val_m["val_dice"]])
                 if config.wandb_project:
                     accelerator.log({"val/loss": val_m["val_loss"], "val/ce": val_m["val_ce"], "val/dice": val_m["val_dice"]}, step=step)
+                    try:
+                        import wandb
+
+                        if wandb.run is not None:
+                            wandb.log(
+                                {"eval/validation_history": wandb.Table(columns=["step", "elapsed_s", "val_loss", "val_ce", "val_dice"], data=val_table_rows)},
+                                step=step,
+                            )
+                    except ImportError:
+                        pass
                 if best_val_loss is None or val_m["val_loss"] < best_val_loss:
                     best_val_loss = val_m["val_loss"]
                     write_ckpt("best.pt", sync=True)
