@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 import random
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -272,6 +273,7 @@ class TotalSegmentatorDataset(Dataset):
         mean: float | None = None,
         std: float | None = None,
         cache_in_memory: bool = False,
+        cache_max_items: int = 0,
         samples_per_epoch: int | None = None,
         seed: int = DEFAULT_SPLIT_SEED,
     ) -> None:
@@ -286,9 +288,10 @@ class TotalSegmentatorDataset(Dataset):
         self.mean = float(task_spec.mean if mean is None else mean)
         self.std = float(task_spec.std if std is None else std) or 1.0
         self.cache_in_memory = bool(cache_in_memory)
+        self.cache_max_items = int(cache_max_items)
         self.samples_per_epoch = samples_per_epoch
         self.rng = np.random.default_rng(seed)
-        self.volume_cache: dict[str, dict[str, Any]] = {}
+        self.volume_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
         weights = dict(task_spec.sampling_weights) if (use_weak_organ_weights and task_spec.sampling_weights) else None
         fg_ratios = build_fg_class_ratios(task_spec.num_classes, weights)
@@ -330,13 +333,16 @@ class TotalSegmentatorDataset(Dataset):
         return int(self.samples_per_epoch) if self.samples_per_epoch is not None else len(self.cases)
 
     def load_case_data(self, record: CaseRecord) -> dict[str, Any]:
-        if self.cache_in_memory and record.case_id in self.volume_cache:
+        if record.case_id in self.volume_cache:
+            self.volume_cache.move_to_end(record.case_id)
             return self.volume_cache[record.case_id]
         image = load_array_zyx(record.image_path, dtype=np.float32)
         label = load_case_label(record, self.task_spec, image.shape)
         item = self.prep_transform({"image": image[None], "label": label[None]})
-        if self.cache_in_memory:
+        if self.cache_in_memory or self.cache_max_items > 0:
             self.volume_cache[record.case_id] = item
+            if not self.cache_in_memory and len(self.volume_cache) > self.cache_max_items:
+                self.volume_cache.popitem(last=False)
         return item
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -358,16 +364,22 @@ def build_dataloader(
     num_workers: int = 0,
     pin_memory: bool = True,
     drop_last: bool = True,
+    persistent_workers: bool | None = None,
+    prefetch_factor: int | None = 2,
 ) -> DataLoader:
     """Create a PyTorch DataLoader configured for FennecSeg 3D patch training."""
-    return DataLoader(
-        dataset,
-        batch_size=batch_size,
-        shuffle=shuffle,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        drop_last=drop_last,
-    )
+    kwargs: dict[str, Any] = {
+        "batch_size": batch_size,
+        "shuffle": shuffle,
+        "num_workers": num_workers,
+        "pin_memory": pin_memory,
+        "drop_last": drop_last,
+    }
+    if num_workers > 0:
+        kwargs["persistent_workers"] = True if persistent_workers is None else bool(persistent_workers)
+        if prefetch_factor is not None:
+            kwargs["prefetch_factor"] = int(prefetch_factor)
+    return DataLoader(dataset, **kwargs)
 
 
 __all__ = [

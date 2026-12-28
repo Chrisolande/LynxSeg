@@ -56,7 +56,7 @@ from fennecseg.registry import (
     load_package,
     parse_model_spec,
 )
-from scripts.benchmark import format_sweep_table, summarize_timings
+from scripts.benchmark import apply_case_shard, format_sweep_table, summarize_timings
 from scripts.eval_metrics import (
     aggregate_dataset_metrics,
     compute_binary_dice,
@@ -619,7 +619,14 @@ def test_accelerate_training_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     )
     assert summary["steps"] == 1
     assert (out_dir / "final.pt").is_file()
+    assert (out_dir / "latest.pt").is_file()
     assert (out_dir / "train_summary.json").is_file()
+
+    # Verify shard splitting for T4x2 multi-GPU benchmarking.
+    dummy_cases = [CaseRecord(case_id=f"c{i}", image_path=Path(f"c{i}.npy")) for i in range(5)]
+    s0, s1 = apply_case_shard(dummy_cases, "0/2"), apply_case_shard(dummy_cases, "1/2")
+    assert [c.case_id for c in s0] == ["c0", "c2", "c4"]
+    assert [c.case_id for c in s1] == ["c1", "c3"]
 
 
 def test_tost_equivalence_helper() -> None:

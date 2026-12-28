@@ -315,6 +315,17 @@ class BenchmarkConfig:
     evaluate: bool = True
     tolerances: tuple[float, ...] = field(default_factory=lambda: DEFAULT_TOLERANCES_MM)
     sweep_min_voxels: list[int] | None = None
+    shard: str | None = None  # e.g. "0/2" or "1/2" to split scans across T4x2 GPUs
+
+
+def apply_case_shard(cases: list[CaseRecord], shard: str | None) -> list[CaseRecord]:
+    if not shard:
+        return cases
+    idx_str, total_str = shard.split("/", 1)
+    idx, total = int(idx_str), int(total_str)
+    if total < 1 or not (0 <= idx < total):
+        raise ValueError(f"Invalid shard '{shard}'; expected 'idx/total' with 0 <= idx < total.")
+    return [case for i, case in enumerate(cases) if i % total == idx]
 
 
 def main(cfg: BenchmarkConfig) -> int:
@@ -330,6 +341,7 @@ def main(cfg: BenchmarkConfig) -> int:
 
     infer_cfg = InferenceConfig.from_metadata(loaded.metadata, **overrides)
     cases = discover_totalseg_cases(cfg.data_root, split=cfg.split, val_holdout=cfg.val_holdout, seed=cfg.split_seed)
+    cases = apply_case_shard(cases, cfg.shard)
     if cfg.max_scans is not None:
         cases = cases[: cfg.max_scans]
 
