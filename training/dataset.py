@@ -277,6 +277,7 @@ class TotalSegmentatorDataset(Dataset):
         std: float | None = None,
         cache_in_memory: bool = False,
         cache_max_items: int = 0,
+        patches_per_case: int = 1,
         samples_per_epoch: int | None = None,
         seed: int = DEFAULT_SPLIT_SEED,
     ) -> None:
@@ -292,7 +293,9 @@ class TotalSegmentatorDataset(Dataset):
         self.std = float(task_spec.std if std is None else std) or 1.0
         self.cache_in_memory = bool(cache_in_memory)
         self.cache_max_items = int(cache_max_items)
+        self.patches_per_case = max(1, int(patches_per_case))
         self.samples_per_epoch = samples_per_epoch
+        self.seed = int(seed)
         self.rng = np.random.default_rng(seed)
         self.volume_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
@@ -332,8 +335,14 @@ class TotalSegmentatorDataset(Dataset):
         self.random_crop = RandSpatialCropd(keys=["image", "label"], roi_size=self.patch_size, random_size=False)
         self.random_crop.set_random_state(seed=seed + 1)
 
+    def reshuffle(self, epoch: int) -> None:
+        """Deterministically shuffle case order across all DDP ranks for the given epoch."""
+        random.Random(self.seed + epoch).shuffle(self.cases)
+
     def __len__(self) -> int:
-        return int(self.samples_per_epoch) if self.samples_per_epoch is not None else len(self.cases)
+        if self.samples_per_epoch is not None:
+            return int(self.samples_per_epoch)
+        return len(self.cases) * self.patches_per_case
 
     def load_case_data(self, record: CaseRecord) -> dict[str, Any]:
         if record.case_id in self.volume_cache:
@@ -349,7 +358,8 @@ class TotalSegmentatorDataset(Dataset):
         return item
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
-        item = self.load_case_data(self.cases[index % len(self.cases)])
+        case_idx = (index // self.patches_per_case) % len(self.cases)
+        item = self.load_case_data(self.cases[case_idx])
         has_fg = any(len(cls_idx) > 0 for cls_idx in item["label_cls_indices"][1:])
         if has_fg and float(self.rng.random()) < self.fg_prob:
             cropped = self.fg_crop(item)[0]

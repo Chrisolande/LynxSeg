@@ -55,6 +55,7 @@ def cmd_run(
     initial_lr: Annotated[float, typer.Option("--initial-lr", help="Initial SGD learning rate.")] = 0.014,
     num_workers: Annotated[int, typer.Option("--num-workers", help="DataLoader workers per rank.")] = 2,
     cache_max_items: Annotated[int, typer.Option("--cache-max-items", help="Max cached volumes per worker.")] = 16,
+    patches_per_case: Annotated[int, typer.Option("--patches-per-case", help="Consecutive patches sampled per loaded scan.")] = 16,
     log_interval: Annotated[int, typer.Option("--log-interval", help="Steps between train logs.")] = 25,
     eval_interval_steps: Annotated[int, typer.Option("--eval-interval-steps", help="Steps between validation runs.")] = 250,
     val_steps: Annotated[int, typer.Option("--val-steps", help="Validation batches per evaluation.")] = 10,
@@ -135,6 +136,8 @@ def cmd_run(
         str(num_workers),
         "--cache-max-items",
         str(cache_max_items),
+        "--patches-per-case",
+        str(patches_per_case),
         "--log-interval",
         str(log_interval),
         "--eval-interval-steps",
@@ -164,6 +167,7 @@ def cmd_run(
     tmp_dir = output_dir.parent / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
+    env.pop("WANDB_SERVICE", None)
     env.setdefault("NCCL_IB_DISABLE", "1")
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("OMP_NUM_THREADS", "2")

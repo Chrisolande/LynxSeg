@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import subprocess
 import time
 from collections.abc import Iterator, Sequence
@@ -85,6 +86,7 @@ class TrainConfig:
     seed: int = 42
     cache_in_memory: bool = False
     cache_max_items: int = 0
+    patches_per_case: int = 1
     pin_memory: bool = True
     log_interval: int = 50
     save_interval_minutes: float = 30.0
@@ -126,10 +128,16 @@ def load_kaggle_secrets_if_available() -> None:
                 pass
 
 
-def iter_infinite(loader: DataLoader) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+def iter_infinite(
+    loader: DataLoader,
+    dataset: TotalSegmentatorDataset | None = None,
+    shuffle_seed: int = 42,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """Yield batches indefinitely without caching batches in memory and reshuffling DDP epochs."""
     epoch = 0
     while True:
+        if dataset is not None and dataset.patches_per_case > 1:
+            random.Random(shuffle_seed + epoch).shuffle(dataset.cases)
         if hasattr(loader, "set_epoch"):
             loader.set_epoch(epoch)
         elif hasattr(loader, "sampler") and hasattr(loader.sampler, "set_epoch"):
@@ -401,10 +409,11 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
     train_ds = TotalSegmentatorDataset(
         train_cases, task_spec, config.patch_size, config.fg_prob, config.use_weak_organ_weights,
         True, clip_bounds, mean_val, std_val, config.cache_in_memory, config.cache_max_items,
+        patches_per_case=config.patches_per_case,
         seed=config.seed + accelerator.process_index,
     )
     train_loader = build_dataloader(
-        train_ds, config.batch_size, True, config.num_workers,
+        train_ds, config.batch_size, config.patches_per_case <= 1, config.num_workers,
         pin_memory=config.pin_memory and accelerator.device.type == "cuda",
         drop_last=len(train_ds) >= config.batch_size,
         prefetch_factor=config.prefetch_factor,
@@ -460,11 +469,25 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
             wandb_kwargs["entity"] = config.wandb_entity
         if active_wandb_id:
             wandb_kwargs["id"] = active_wandb_id
-        accelerator.init_trackers(
-            project_name=config.wandb_project,
-            config={**config.to_dict(), "num_parameters": param_count, "world_size": accelerator.num_processes},
-            init_kwargs={"wandb": wandb_kwargs},
-        )
+        try:
+            accelerator.init_trackers(
+                project_name=config.wandb_project,
+                config={**config.to_dict(), "num_parameters": param_count, "world_size": accelerator.num_processes},
+                init_kwargs={"wandb": wandb_kwargs},
+            )
+        except Exception as exc:
+            if active_wandb_id and "in use" in str(exc).lower():
+                if accelerator.is_main_process:
+                    print(f"[wandb] run ID {active_wandb_id} still in use; starting a fresh W&B run ID", flush=True)
+                wandb_kwargs.pop("id", None)
+                active_wandb_id = None
+                accelerator.init_trackers(
+                    project_name=config.wandb_project,
+                    config={**config.to_dict(), "num_parameters": param_count, "world_size": accelerator.num_processes},
+                    init_kwargs={"wandb": wandb_kwargs},
+                )
+            else:
+                raise
         if accelerator.is_main_process:
             try:
                 import wandb
@@ -511,7 +534,7 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
     last_save_time = session_start
     last_log_time = session_start
     save_interval_s = max(0.0, config.save_interval_minutes * 60.0)
-    batch_iter = iter_infinite(train_loader)
+    batch_iter = iter_infinite(train_loader, dataset=train_ds, shuffle_seed=config.seed)
     loss_history: list[dict[str, float]] = []
     val_table_rows: list[list[float]] = []
     run_totals = [0.0, 0.0, 0.0]
