@@ -1,46 +1,13 @@
-"""Weights & Biases visual overlay and model-artifact helpers for 3D CT segmentation."""
+"""Weights & Biases prediction table, error map, and model-artifact helpers for 3D CT segmentation."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-
-CLASS_COLOR_PALETTE: np.ndarray = np.array(
-    [
-        [0, 0, 0],
-        [230, 57, 70],
-        [29, 130, 210],
-        [42, 157, 143],
-        [233, 196, 106],
-        [244, 162, 97],
-        [155, 93, 229],
-        [0, 187, 249],
-        [241, 91, 181],
-        [138, 201, 38],
-        [255, 190, 11],
-        [131, 56, 236],
-        [255, 0, 110],
-        [58, 134, 255],
-        [6, 214, 160],
-        [255, 107, 107],
-        [78, 205, 196],
-        [199, 125, 255],
-        [255, 159, 28],
-        [46, 196, 182],
-        [231, 29, 54],
-        [114, 9, 183],
-        [67, 97, 238],
-        [76, 201, 240],
-        [181, 23, 158],
-        [144, 190, 109],
-        [249, 199, 79],
-    ],
-    dtype=np.uint8,
-)
 
 ERROR_FN_COLOR = np.array([255, 65, 54], dtype=np.float32)
 ERROR_FP_COLOR = np.array([0, 195, 255], dtype=np.float32)
@@ -61,7 +28,7 @@ def select_richest_slice_indices(
     gt_zyx: np.ndarray,
     pred_zyx: np.ndarray | None = None,
 ) -> tuple[int, int, int]:
-    """Choose (z, y, x) indices maximizing foreground voxels on each orthogonal plane."""
+    """Choose ``(z, y, x)`` indices maximizing foreground voxels on each orthogonal plane."""
     source = gt_zyx if int((gt_zyx > 0).sum()) > 0 else pred_zyx
     if source is None or int((source > 0).sum()) == 0:
         return (int(gt_zyx.shape[0] // 2), int(gt_zyx.shape[1] // 2), int(gt_zyx.shape[2] // 2))
@@ -77,47 +44,36 @@ def select_richest_axial_index(gt_zyx: np.ndarray, pred_zyx: np.ndarray | None =
     return select_richest_slice_indices(gt_zyx, pred_zyx)[0]
 
 
-def class_color_for_id(class_id: int) -> np.ndarray:
-    """Return a consistent RGB uint8 color for a foreground class ID."""
-    if class_id <= 0:
-        return CLASS_COLOR_PALETTE[0]
-    palette_n = CLASS_COLOR_PALETTE.shape[0] - 1
-    return CLASS_COLOR_PALETTE[1 + ((class_id - 1) % palette_n)]
+def build_wandb_class_labels(label_map: Mapping[int, str]) -> dict[int, str]:
+    """Ensure class label dictionary includes ``0: 'background'`` for W&B mask overlays."""
+    labels = {int(k): str(v) for k, v in label_map.items()}
+    labels.setdefault(0, "background")
+    return labels
 
 
-def compute_mask_contour(mask_2d: np.ndarray) -> np.ndarray:
-    """Compute a 1-pixel binary boundary mask for any foreground label transition."""
-    padded = np.pad(mask_2d, 1, mode="edge")
-    center = mask_2d
-    diff = (
-        (center != padded[:-2, 1:-1])
-        | (center != padded[2:, 1:-1])
-        | (center != padded[1:-1, :-2])
-        | (center != padded[1:-1, 2:])
-    )
-    return (center > 0) & diff
+def build_wandb_class_set(label_map: Mapping[int, str]) -> Any:
+    """Build a ``wandb.Classes`` registry from ``label_map`` for interactive Table masks."""
+    import wandb
+
+    labels = build_wandb_class_labels(label_map)
+    return wandb.Classes([{"name": name, "id": cid} for cid, name in sorted(labels.items())])
 
 
-def render_mask_overlay_rgb(
-    ct_u8: np.ndarray,
-    mask_2d: np.ndarray,
-    alpha: float = 0.28,
-) -> np.ndarray:
-    """Render a 2D CT slice with semi-transparent class fills and crisp 1px contours."""
-    base = np.stack([ct_u8, ct_u8, ct_u8], axis=-1).astype(np.float32)
-    out = base.copy()
-    fg_ids = [int(cid) for cid in np.unique(mask_2d) if int(cid) > 0]
-    if not fg_ids:
-        return np.clip(out, 0.0, 255.0).astype(np.uint8)
+def build_wandb_mask_image(
+    bg_img: np.ndarray,
+    class_set: Any,
+    pred_mask: np.ndarray | None = None,
+    true_mask: np.ndarray | None = None,
+) -> Any:
+    """Build a ``wandb.Image`` carrying an interactive prediction or ground-truth mask layer."""
+    import wandb
 
-    contour = compute_mask_contour(mask_2d)
-    for cid in fg_ids:
-        color = class_color_for_id(cid).astype(np.float32)
-        region = mask_2d == cid
-        out[region] = (1.0 - alpha) * base[region] + alpha * color
-        edge = region & contour
-        out[edge] = color
-    return np.clip(np.rint(out), 0.0, 255.0).astype(np.uint8)
+    masks: dict[str, dict[str, Any]] = {}
+    if pred_mask is not None:
+        masks["prediction"] = {"mask_data": np.asarray(pred_mask, dtype=np.uint8)}
+    if true_mask is not None:
+        masks["ground_truth"] = {"mask_data": np.asarray(true_mask, dtype=np.uint8)}
+    return wandb.Image(bg_img, classes=class_set, masks=masks)
 
 
 def render_error_map_rgb(
@@ -125,7 +81,7 @@ def render_error_map_rgb(
     gt_2d: np.ndarray,
     pred_2d: np.ndarray,
 ) -> np.ndarray:
-    """Render error map: red=FN (missed), cyan=FP (extra), amber=class confusion."""
+    """Render error map over dimmed CT: red=FN (missed), cyan=FP (extra), amber=class confusion."""
     base = np.stack([ct_u8, ct_u8, ct_u8], axis=-1).astype(np.float32) * 0.65
     fn_mask = (gt_2d > 0) & (pred_2d == 0)
     fp_mask = (gt_2d == 0) & (pred_2d > 0)
@@ -138,151 +94,135 @@ def render_error_map_rgb(
     return np.clip(np.rint(out), 0.0, 255.0).astype(np.uint8)
 
 
-def render_triplane_review_grid(
-    ct_zyx: np.ndarray,
-    gt_zyx: np.ndarray,
-    pred_zyx: np.ndarray,
-    alpha: float = 0.28,
-    upscale: int = 2,
-    border_px: int = 2,
-) -> tuple[np.ndarray, dict[str, Any]]:
-    """Build a 3-plane x 4-column RGB review grid: CT | GT | Prediction | Error Map."""
-    z_idx, y_idx, x_idx = select_richest_slice_indices(gt_zyx, pred_zyx)
-    planes = (
-        (ct_zyx[z_idx], gt_zyx[z_idx], pred_zyx[z_idx]),
-        (ct_zyx[:, y_idx, :], gt_zyx[:, y_idx, :], pred_zyx[:, y_idx, :]),
-        (ct_zyx[:, :, x_idx], gt_zyx[:, :, x_idx], pred_zyx[:, :, x_idx]),
-    )
-    rows: list[np.ndarray] = []
-    scale = max(1, int(upscale))
-    for ct_2d, gt_2d, pred_2d in planes:
-        ct_u8 = normalize_slice_to_uint8(ct_2d)
-        ct_rgb = np.stack([ct_u8, ct_u8, ct_u8], axis=-1)
-        gt_rgb = render_mask_overlay_rgb(ct_u8, gt_2d, alpha=alpha)
-        pred_rgb = render_mask_overlay_rgb(ct_u8, pred_2d, alpha=alpha)
-        err_rgb = render_error_map_rgb(ct_u8, gt_2d, pred_2d)
+def compute_slice_metrics(
+    pred_2d: np.ndarray,
+    gt_2d: np.ndarray,
+    label_map: Mapping[int, str],
+) -> dict[str, Any]:
+    """Compute per-class 2D slice Dice (None when absent in both), macro mean Dice, and error counts."""
+    fg_items = [(int(cid), str(name)) for cid, name in sorted(label_map.items()) if int(cid) > 0]
+    per_class: dict[str, float | None] = {}
+    present_dices: list[float] = []
+    for cid, name in fg_items:
+        p = pred_2d == cid
+        g = gt_2d == cid
+        p_sum = int(p.sum())
+        g_sum = int(g.sum())
+        if p_sum == 0 and g_sum == 0:
+            per_class[name] = None
+        elif p_sum == 0 or g_sum == 0:
+            per_class[name] = 0.0
+            present_dices.append(0.0)
+        else:
+            inter = int(np.count_nonzero(p & g))
+            score = float(2.0 * inter / (p_sum + g_sum))
+            per_class[name] = score
+            present_dices.append(score)
 
-        sep = np.full((ct_u8.shape[0], border_px, 3), 255, dtype=np.uint8)
-        row = np.concatenate([ct_rgb, sep, gt_rgb, sep, pred_rgb, sep, err_rgb], axis=1)
-        if scale > 1:
-            row = np.repeat(np.repeat(row, scale, axis=0), scale, axis=1)
-        rows.append(row)
-
-    max_w = max(r.shape[1] for r in rows)
-    padded_rows: list[np.ndarray] = []
-    h_sep = np.full((border_px * scale, max_w, 3), 255, dtype=np.uint8)
-    for idx, row in enumerate(rows):
-        if row.shape[1] < max_w:
-            pad_w = max_w - row.shape[1]
-            row = np.pad(row, ((0, 0), (0, pad_w), (0, 0)), mode="constant", constant_values=0)
-        padded_rows.append(row)
-        if idx < len(rows) - 1:
-            padded_rows.append(h_sep)
-
-    grid = np.concatenate(padded_rows, axis=0)
-    stats = {
-        "z": z_idx,
-        "y": y_idx,
-        "x": x_idx,
-        "fn_px": int(((gt_zyx > 0) & (pred_zyx == 0)).sum()),
-        "fp_px": int(((gt_zyx == 0) & (pred_zyx > 0)).sum()),
-        "conf_px": int(((gt_zyx > 0) & (pred_zyx > 0) & (gt_zyx != pred_zyx)).sum()),
-        "gt_classes": [int(c) for c in np.unique(gt_zyx) if int(c) > 0],
-        "pred_classes": [int(c) for c in np.unique(pred_zyx) if int(c) > 0],
+    return {
+        "mean_dice": float(np.mean(present_dices)) if present_dices else None,
+        "fn_px": int(np.count_nonzero((gt_2d > 0) & (pred_2d == 0))),
+        "fp_px": int(np.count_nonzero((gt_2d == 0) & (pred_2d > 0))),
+        "conf_px": int(np.count_nonzero((gt_2d > 0) & (pred_2d > 0) & (gt_2d != pred_2d))),
+        "per_class_dice": per_class,
     }
-    return grid, stats
 
 
-def build_wandb_class_labels(label_map: Mapping[int, str]) -> dict[int, str]:
-    """Ensure class label dictionary includes ``0: 'background'`` for W&B mask overlays."""
-    labels = {int(k): str(v) for k, v in label_map.items()}
-    labels.setdefault(0, "background")
-    return labels
+def extract_orthogonal_slice(
+    vol_zyx: np.ndarray,
+    plane: str,
+    indices_zyx: tuple[int, int, int],
+) -> tuple[np.ndarray, int]:
+    """Slice a ``(Z, Y, X)`` volume along ``axial``, ``coronal``, or ``sagittal``."""
+    z_idx, y_idx, x_idx = indices_zyx
+    if plane == "axial":
+        return vol_zyx[z_idx], z_idx
+    if plane == "coronal":
+        return vol_zyx[:, y_idx, :], y_idx
+    if plane == "sagittal":
+        return vol_zyx[:, :, x_idx], x_idx
+    raise ValueError(f"Unsupported plane {plane!r}. Expected 'axial', 'coronal', or 'sagittal'.")
 
 
-def build_wandb_segmentation_images(
+def build_wandb_predictions_table(
     images_b1dhw: torch.Tensor,
     targets_bdhw: torch.Tensor,
     preds_bdhw: torch.Tensor,
     label_map: Mapping[int, str],
     max_samples: int = 2,
     step: int | None = None,
-) -> list[Any]:
-    """Build interactive ``wandb.Image`` overlays with Ground Truth and Prediction masks."""
+    planes: Sequence[str] = ("axial",),
+    sample_ids: Sequence[str] | None = None,
+) -> Any | None:
+    """Build a sortable ``wandb.Table`` with raw CT, interactive GT & Pred masks, Error Map, and per-class Dice."""
     try:
         import wandb
     except ImportError:
-        return []
+        return None
 
-    cls_labels = build_wandb_class_labels(label_map)
+    fg_items = [(int(cid), str(name)) for cid, name in sorted(label_map.items()) if int(cid) > 0]
+    class_set = build_wandb_class_set(label_map)
+    columns = [
+        "id",
+        "step",
+        "plane",
+        "slice_idx",
+        "raw_ct",
+        "ground_truth",
+        "prediction",
+        "error_map",
+        "mean_dice",
+        "fn_px",
+        "fp_px",
+        "conf_px",
+        *(f"dice_{name}" for _, name in fg_items),
+    ]
+
     img_np = images_b1dhw.detach().cpu().float().numpy()
     gt_np = targets_bdhw.detach().cpu().numpy()
     pred_np = preds_bdhw.detach().cpu().numpy()
 
     batch_n = min(int(img_np.shape[0]), max(1, int(max_samples)))
-    out_images: list[Any] = []
+    rows_with_sort: list[tuple[float, list[Any]]] = []
     for idx in range(batch_n):
         vol_ct = img_np[idx, 0] if img_np.ndim == 5 else img_np[idx]
         vol_gt = gt_np[idx]
         vol_pred = pred_np[idx]
-        z_idx = select_richest_axial_index(vol_gt, vol_pred)
-        ct_u8 = normalize_slice_to_uint8(vol_ct[z_idx])
-        gt_u8 = np.clip(vol_gt[z_idx], 0, 255).astype(np.uint8)
-        pred_u8 = np.clip(vol_pred[z_idx], 0, 255).astype(np.uint8)
+        indices_zyx = select_richest_slice_indices(vol_gt, vol_pred)
+        base_id = sample_ids[idx] if sample_ids and idx < len(sample_ids) else f"val_sample_{idx}"
 
-        caption = f"val_sample_{idx} z={z_idx}" if step is None else f"step={step} sample={idx} z={z_idx}"
-        out_images.append(
-            wandb.Image(
-                ct_u8,
-                caption=caption,
-                masks={
-                    "predictions": {"mask_data": pred_u8, "class_labels": cls_labels},
-                    "ground_truth": {"mask_data": gt_u8, "class_labels": cls_labels},
-                },
-            )
-        )
-    return out_images
+        for plane in planes:
+            ct_2d, slice_idx = extract_orthogonal_slice(vol_ct, plane, indices_zyx)
+            gt_2d, _ = extract_orthogonal_slice(vol_gt, plane, indices_zyx)
+            pred_2d, _ = extract_orthogonal_slice(vol_pred, plane, indices_zyx)
 
+            ct_u8 = normalize_slice_to_uint8(ct_2d)
+            gt_u8 = np.clip(gt_2d, 0, 255).astype(np.uint8)
+            pred_u8 = np.clip(pred_2d, 0, 255).astype(np.uint8)
+            err_rgb = render_error_map_rgb(ct_u8, gt_u8, pred_u8)
 
-def build_wandb_error_grid_images(
-    images_b1dhw: torch.Tensor,
-    targets_bdhw: torch.Tensor,
-    preds_bdhw: torch.Tensor,
-    label_map: Mapping[int, str],
-    max_samples: int = 2,
-    step: int | None = None,
-    alpha: float = 0.28,
-    upscale: int = 2,
-) -> list[Any]:
-    """Build 3-plane x 4-column review grids (CT | GT | Pred | Error Map) for W&B Media."""
-    try:
-        import wandb
-    except ImportError:
-        return []
+            metrics = compute_slice_metrics(pred_u8, gt_u8, label_map)
+            row_id = f"{base_id}_{plane}" if len(planes) > 1 else base_id
+            row: list[Any] = [
+                row_id,
+                int(step) if step is not None else 0,
+                plane,
+                int(slice_idx),
+                wandb.Image(ct_u8),
+                build_wandb_mask_image(ct_u8, class_set, true_mask=gt_u8),
+                build_wandb_mask_image(ct_u8, class_set, pred_mask=pred_u8),
+                wandb.Image(err_rgb),
+                metrics["mean_dice"],
+                metrics["fn_px"],
+                metrics["fp_px"],
+                metrics["conf_px"],
+                *(metrics["per_class_dice"][name] for _, name in fg_items),
+            ]
+            sort_key = float(metrics["mean_dice"]) if metrics["mean_dice"] is not None else 2.0
+            rows_with_sort.append((sort_key, row))
 
-    cls_labels = build_wandb_class_labels(label_map)
-    img_np = images_b1dhw.detach().cpu().float().numpy()
-    gt_np = targets_bdhw.detach().cpu().numpy()
-    pred_np = preds_bdhw.detach().cpu().numpy()
-
-    batch_n = min(int(img_np.shape[0]), max(1, int(max_samples)))
-    out_images: list[Any] = []
-    for idx in range(batch_n):
-        vol_ct = img_np[idx, 0] if img_np.ndim == 5 else img_np[idx]
-        vol_gt = gt_np[idx]
-        vol_pred = pred_np[idx]
-        grid_rgb, stats = render_triplane_review_grid(vol_ct, vol_gt, vol_pred, alpha=alpha, upscale=upscale)
-        present_ids = sorted(set(stats["gt_classes"]) | set(stats["pred_classes"]))
-        present_names = [cls_labels.get(cid, str(cid)) for cid in present_ids[:6]]
-        class_summary = ",".join(present_names) if present_names else "none"
-        prefix = f"step={step} " if step is not None else ""
-        caption = (
-            f"{prefix}sample={idx} (z={stats['z']},y={stats['y']},x={stats['x']}) "
-            f"| rows: Axial/Coronal/Sagittal | cols: CT | GT | Pred | Err(R=FN,C=FP,Y=Conf) "
-            f"| FN={stats['fn_px']} FP={stats['fp_px']} Conf={stats['conf_px']} | cls={class_summary}"
-        )
-        out_images.append(wandb.Image(grid_rgb, caption=caption))
-    return out_images
+    rows_with_sort.sort(key=lambda item: item[0])
+    return wandb.Table(columns=columns, data=[row for _, row in rows_with_sort])
 
 
 def log_wandb_checkpoint_artifact(
@@ -315,14 +255,15 @@ def log_test_eval_to_wandb(
     raw_summary: Mapping[str, Any],
     gated_summary: Mapping[str, Any],
     task_name: str,
+    label_map: Mapping[int, str],
     run_id: str | None = None,
     project: str = "lynxseg",
     entity: str | None = None,
     extra_summary: Mapping[str, Any] | None = None,
     per_case_rows: list[Mapping[str, Any]] | None = None,
-    qualitative_images: list[tuple[str, np.ndarray]] | None = None,
+    visual_case_entries: list[Mapping[str, Any]] | None = None,
 ) -> bool:
-    """Log full-volume test evaluation metrics, tables, and best/median/worst grids to W&B."""
+    """Log full-volume test evaluation metrics, tables, and interactive visual predictions table to W&B."""
     try:
         import wandb
     except ImportError:
@@ -361,7 +302,6 @@ def log_test_eval_to_wandb(
         for key, val in summary_updates.items():
             run.summary[key] = val
 
-        # Per-structure table (raw vs gated).
         struct_cols = [
             "structure",
             "class_id",
@@ -391,15 +331,20 @@ def log_test_eval_to_wandb(
                     ginfo.get("nsd_3mm"),
                 ]
             )
+        struct_data.sort(key=lambda r: float(r[5]) if r[5] is not None else 2.0)
         log_payload: dict[str, Any] = {
             "test/per_structure_table": wandb.Table(columns=struct_cols, data=struct_data),
         }
 
         if per_case_rows:
             case_cols = ["case_id", "rank_tag", "mean_dice", "nsd_2mm", "nsd_3mm", "absent_fp", "infer_s"]
-            case_data = [[row.get(col) for col in case_cols] for row in per_case_rows]
+            sorted_cases = sorted(
+                per_case_rows,
+                key=lambda r: float(r["mean_dice"]) if r.get("mean_dice") is not None else 2.0,
+            )
+            case_data = [[row.get(col) for col in case_cols] for row in sorted_cases]
             log_payload["test/per_case_table"] = wandb.Table(columns=case_cols, data=case_data)
-            dices = [float(r["mean_dice"]) for r in per_case_rows if r.get("mean_dice") is not None]
+            dices = [float(r["mean_dice"]) for r in sorted_cases if r.get("mean_dice") is not None]
             if dices:
                 arr = np.asarray(dices, dtype=np.float64)
                 run.summary["test/case_dice_median"] = float(np.median(arr))
@@ -408,10 +353,55 @@ def log_test_eval_to_wandb(
                 run.summary["test/case_dice_min"] = float(np.min(arr))
                 run.summary["test/case_dice_max"] = float(np.max(arr))
 
-        if qualitative_images:
-            log_payload["test/qualitative_review_grids"] = [
-                wandb.Image(img_rgb, caption=cap) for cap, img_rgb in qualitative_images
+        if visual_case_entries:
+            fg_items = [(int(cid), str(name)) for cid, name in sorted(label_map.items()) if int(cid) > 0]
+            class_set = build_wandb_class_set(label_map)
+            vis_cols = [
+                "case_id",
+                "rank_tag",
+                "plane",
+                "slice_idx",
+                "raw_ct",
+                "ground_truth",
+                "prediction",
+                "error_map",
+                "mean_dice",
+                "nsd_2mm",
+                "nsd_3mm",
+                "absent_fp",
+                "infer_s",
+                *(f"dice_{name}" for _, name in fg_items),
             ]
+            vis_rows: list[tuple[float, list[Any]]] = []
+            for entry in visual_case_entries:
+                ct_u8 = normalize_slice_to_uint8(entry["ct_2d"])
+                gt_u8 = np.clip(entry["gt_2d"], 0, 255).astype(np.uint8)
+                pred_u8 = np.clip(entry["pred_2d"], 0, 255).astype(np.uint8)
+                err_rgb = render_error_map_rgb(ct_u8, gt_u8, pred_u8)
+                per_org = entry.get("per_class_dice", {})
+                row = [
+                    str(entry["case_id"]),
+                    str(entry.get("rank_tag", "")),
+                    str(entry.get("plane", "axial")),
+                    int(entry.get("slice_idx", 0)),
+                    wandb.Image(ct_u8),
+                    build_wandb_mask_image(ct_u8, class_set, true_mask=gt_u8),
+                    build_wandb_mask_image(ct_u8, class_set, pred_mask=pred_u8),
+                    wandb.Image(err_rgb),
+                    entry.get("mean_dice"),
+                    entry.get("nsd_2mm"),
+                    entry.get("nsd_3mm"),
+                    entry.get("absent_fp"),
+                    entry.get("infer_s"),
+                    *(per_org.get(name) for _, name in fg_items),
+                ]
+                sort_val = float(entry["mean_dice"]) if entry.get("mean_dice") is not None else 2.0
+                vis_rows.append((sort_val, row))
+            vis_rows.sort(key=lambda item: item[0])
+            log_payload["test/predictions_table"] = wandb.Table(
+                columns=vis_cols,
+                data=[row for _, row in vis_rows],
+            )
 
         run.log(log_payload)
         return True
@@ -421,21 +411,19 @@ def log_test_eval_to_wandb(
 
 
 __all__ = [
-    "CLASS_COLOR_PALETTE",
     "ERROR_CONF_COLOR",
     "ERROR_FN_COLOR",
     "ERROR_FP_COLOR",
     "build_wandb_class_labels",
-    "build_wandb_error_grid_images",
-    "build_wandb_segmentation_images",
-    "class_color_for_id",
-    "compute_mask_contour",
+    "build_wandb_class_set",
+    "build_wandb_mask_image",
+    "build_wandb_predictions_table",
+    "compute_slice_metrics",
+    "extract_orthogonal_slice",
     "log_test_eval_to_wandb",
     "log_wandb_checkpoint_artifact",
     "normalize_slice_to_uint8",
     "render_error_map_rgb",
-    "render_mask_overlay_rgb",
-    "render_triplane_review_grid",
     "select_richest_axial_index",
     "select_richest_slice_indices",
 ]

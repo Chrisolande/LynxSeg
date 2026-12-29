@@ -300,14 +300,17 @@ def test_lynxseg_training_pgps_and_export_roundtrip(tmp_path: Path) -> None:
     assert loaded.metadata.architecture["preset"] == "nano"
 
 
-def test_modular_packages_lut_gating_and_wandb_utils() -> None:
-    """Verify modular subpackage exports, LUT presence gating, and W&B overlay helpers."""
+def test_modular_packages_lut_gating_and_wandb_utils(monkeypatch) -> None:
+    """Verify modular subpackage exports, LUT presence gating, and W&B predictions table helpers."""
+    import sys
+    import types
+
     from lynxseg.inference import apply_presence_lut_gating, compile_for_streaming
     from lynxseg.losses import LynxSegCompositeLoss as PkgLoss
     from lynxseg.models import LynxSeg3D as PkgModel
     from training.wandb_utils import (
         build_wandb_class_labels,
-        build_wandb_segmentation_images,
+        build_wandb_predictions_table,
         normalize_slice_to_uint8,
         select_richest_axial_index,
     )
@@ -329,30 +332,78 @@ def test_modular_packages_lut_gating_and_wandb_utils() -> None:
     assert int((labels == 3).sum().item()) == 20 * 8 * 8
     assert int((labels == 4).sum().item()) == 0
 
-    # Verify W&B slice normalization, richest-slice selection, and mask overlay builder.
+    # Verify W&B slice normalization, richest-slice selection, and sorted predictions table builder.
     ct = torch.randn(2, 1, 8, 16, 16)
     gt = torch.zeros(2, 8, 16, 16, dtype=torch.long)
     gt[0, 5, 4:10, 4:10] = 1
+    gt[1, 3, 2:10, 2:10] = 1
     pred = gt.clone()
+    pred[1, 3, 2:6, 2:10] = 0  # Make sample 1 worse than sample 0 so sort puts sample 1 first.
     assert select_richest_axial_index(gt[0].numpy()) == 5
     u8 = normalize_slice_to_uint8(ct[0, 0, 5].numpy())
     assert u8.dtype == np.uint8 and u8.shape == (16, 16)
     cls_map = build_wandb_class_labels({1: "spleen", 2: "liver"})
     assert cls_map[0] == "background" and cls_map[1] == "spleen"
-    imgs = build_wandb_segmentation_images(ct, gt, pred, label_map={1: "spleen"}, max_samples=2, step=10)
-    # If wandb is installed, verify two wandb.Image objects are created; otherwise empty list is valid.
-    assert len(imgs) in (0, 2)
 
+    fake_wandb = types.ModuleType("wandb")
 
-def test_wandb_triplane_review_grid_and_error_map() -> None:
-    """Verify tri-plane CT | GT | Pred | Error Map rendering and FN/FP/confusion channels."""
-    from training.wandb_utils import (
-        build_wandb_error_grid_images,
-        compute_mask_contour,
-        render_error_map_rgb,
-        render_mask_overlay_rgb,
-        render_triplane_review_grid,
+    class FakeClasses:
+        def __init__(self, class_set):
+            self.class_set = class_set
+
+    class FakeImage:
+        def __init__(self, data, classes=None, masks=None):
+            self.data = data
+            self.classes = classes
+            self.masks = masks
+
+    class FakeTable:
+        def __init__(self, columns, data):
+            self.columns = columns
+            self.data = data
+
+    fake_wandb.Classes = FakeClasses
+    fake_wandb.Image = FakeImage
+    fake_wandb.Table = FakeTable
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+
+    table = build_wandb_predictions_table(ct, gt, pred, label_map={1: "spleen", 2: "liver"}, max_samples=2, step=500)
+    assert table is not None
+    assert table.columns == [
+        "id",
+        "step",
+        "plane",
+        "slice_idx",
+        "raw_ct",
+        "ground_truth",
+        "prediction",
+        "error_map",
+        "mean_dice",
+        "fn_px",
+        "fp_px",
+        "conf_px",
+        "dice_spleen",
+        "dice_liver",
+    ]
+    assert len(table.data) == 2
+    # Sorted ascending by mean_dice: worse sample (sample 1) appears first.
+    assert table.data[0][0] == "val_sample_1"
+    assert table.data[1][0] == "val_sample_0"
+    assert table.data[0][8] < table.data[1][8]
+    assert "ground_truth" in table.data[0][5].masks
+    assert "prediction" in table.data[0][6].masks
+    assert table.data[0][7].data.shape == (16, 16, 3)
+
+    tri_table = build_wandb_predictions_table(
+        ct, gt, pred, label_map={1: "spleen", 2: "liver"}, max_samples=2, step=500, planes=("axial", "coronal", "sagittal")
     )
+    assert tri_table is not None and len(tri_table.data) == 6
+    assert {row[2] for row in tri_table.data} == {"axial", "coronal", "sagittal"}
+
+
+def test_wandb_error_map_and_slice_metrics() -> None:
+    """Verify error map RGB channels (FN=red, FP=cyan, confusion=amber) and per-class slice Dice."""
+    from training.wandb_utils import compute_slice_metrics, render_error_map_rgb
 
     ct_2d = np.full((12, 12), 120, dtype=np.uint8)
     gt_2d = np.zeros((12, 12), dtype=np.uint8)
@@ -361,34 +412,21 @@ def test_wandb_triplane_review_grid_and_error_map() -> None:
     pred_2d[2:4, 2:4] = 1  # TP
     pred_2d[4:6, 4:6] = 2  # class confusion (GT=1, Pred=2)
     pred_2d[8:10, 8:10] = 3  # FP (GT=0, Pred=3)
-    # FN is GT=1, Pred=0 at [2:4, 4:6] and [4:6, 2:4]
-
-    contour = compute_mask_contour(gt_2d)
-    assert bool(contour[2, 2]) is True
-    assert bool(contour[3, 3]) is False
-
-    overlay = render_mask_overlay_rgb(ct_2d, gt_2d, alpha=0.28)
-    assert overlay.shape == (12, 12, 3) and overlay.dtype == np.uint8
 
     err = render_error_map_rgb(ct_2d, gt_2d, pred_2d)
     assert err.shape == (12, 12, 3) and err.dtype == np.uint8
-    # FN should be red-dominant, FP should be cyan/blue-dominant, confusion should be amber (high R & G, low B).
     assert int(err[2, 5, 0]) > int(err[2, 5, 2]) + 100
     assert int(err[8, 8, 2]) > int(err[8, 8, 0]) + 100
     assert int(err[4, 4, 0]) > 180 and int(err[4, 4, 1]) > 140 and int(err[4, 4, 2]) < 40
 
-    # Tri-plane grid with 4 columns and empty second sample should succeed without error.
-    ct = torch.randn(2, 1, 8, 10, 12)
-    gt = torch.zeros(2, 8, 10, 12, dtype=torch.long)
-    pred = torch.zeros(2, 8, 10, 12, dtype=torch.long)
-    gt[0, 3, 2:6, 2:6] = 1
-    pred[0, 3, 3:7, 3:7] = 1
-    grid, stats = render_triplane_review_grid(ct[0, 0].numpy(), gt[0].numpy(), pred[0].numpy(), upscale=2)
-    assert grid.ndim == 3 and grid.shape[2] == 3 and grid.dtype == np.uint8
-    assert stats["fn_px"] > 0 and stats["fp_px"] > 0 and stats["conf_px"] == 0
-
-    grids = build_wandb_error_grid_images(ct, gt, pred, label_map={1: "heart"}, max_samples=2, step=750)
-    assert len(grids) in (0, 2)
+    metrics = compute_slice_metrics(pred_2d, gt_2d, {1: "heart", 2: "trachea", 3: "lobe", 4: "absent"})
+    assert metrics["fn_px"] == 8
+    assert metrics["fp_px"] == 4
+    assert metrics["conf_px"] == 4
+    assert metrics["per_class_dice"]["absent"] is None
+    assert metrics["per_class_dice"]["trachea"] == 0.0
+    assert metrics["per_class_dice"]["lobe"] == 0.0
+    assert 0.0 < float(metrics["per_class_dice"]["heart"]) < 1.0
 
 
 def test_losses_no_fp16_overflow_on_large_organs() -> None:

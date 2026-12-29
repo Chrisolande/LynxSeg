@@ -58,8 +58,7 @@ from training.scheduler import (
     build_optimizer,
 )
 from training.wandb_utils import (
-    build_wandb_error_grid_images,
-    build_wandb_segmentation_images,
+    build_wandb_predictions_table,
     log_wandb_checkpoint_artifact,
 )
 
@@ -952,27 +951,18 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
                                 }
                                 if vis_batches:
                                     vis_imgs, vis_tgts, vis_preds = vis_batches[0]
-                                    wb_imgs = build_wandb_segmentation_images(
+                                    wb_table = build_wandb_predictions_table(
                                         vis_imgs,
                                         vis_tgts,
                                         vis_preds,
                                         label_map=task_spec.label_map,
                                         max_samples=config.wandb_image_max_samples,
                                         step=step,
+                                        planes=("axial", "coronal", "sagittal"),
                                     )
-                                    if wb_imgs:
-                                        wb_payload["val/segmentation_overlays"] = wb_imgs
-                                    wb_grids = build_wandb_error_grid_images(
-                                        vis_imgs,
-                                        vis_tgts,
-                                        vis_preds,
-                                        label_map=task_spec.label_map,
-                                        max_samples=config.wandb_image_max_samples,
-                                        step=step,
-                                    )
-                                    if wb_grids:
-                                        wb_payload["val/segmentation_review_grid"] = wb_grids
-                                wandb.log(wb_payload, step=step)
+                                    if wb_table is not None:
+                                        wb_payload["val/predictions_table"] = wb_table
+                                wandb.run.log(wb_payload, step=step)
                         except ImportError:
                             pass
                     if best_val_loss is None or val_m["val_loss"] < best_val_loss:
