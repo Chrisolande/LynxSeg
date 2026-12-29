@@ -58,6 +58,7 @@ from training.scheduler import (
     build_optimizer,
 )
 from training.wandb_utils import (
+    build_wandb_error_grid_images,
     build_wandb_segmentation_images,
     log_wandb_checkpoint_artifact,
 )
@@ -961,6 +962,16 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
                                     )
                                     if wb_imgs:
                                         wb_payload["val/segmentation_overlays"] = wb_imgs
+                                    wb_grids = build_wandb_error_grid_images(
+                                        vis_imgs,
+                                        vis_tgts,
+                                        vis_preds,
+                                        label_map=task_spec.label_map,
+                                        max_samples=config.wandb_image_max_samples,
+                                        step=step,
+                                    )
+                                    if wb_grids:
+                                        wb_payload["val/segmentation_review_grid"] = wb_grids
                                 wandb.log(wb_payload, step=step)
                         except ImportError:
                             pass
