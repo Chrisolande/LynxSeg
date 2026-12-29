@@ -311,6 +311,115 @@ def log_wandb_checkpoint_artifact(
     return True
 
 
+def log_test_eval_to_wandb(
+    raw_summary: Mapping[str, Any],
+    gated_summary: Mapping[str, Any],
+    task_name: str,
+    run_id: str | None = None,
+    project: str = "lynxseg",
+    entity: str | None = None,
+    extra_summary: Mapping[str, Any] | None = None,
+    per_case_rows: list[Mapping[str, Any]] | None = None,
+    qualitative_images: list[tuple[str, np.ndarray]] | None = None,
+) -> bool:
+    """Log full-volume test evaluation metrics, tables, and best/median/worst grids to W&B."""
+    try:
+        import wandb
+    except ImportError:
+        return False
+
+    init_kwargs: dict[str, Any] = {"project": project}
+    if entity:
+        init_kwargs["entity"] = entity
+    if run_id:
+        init_kwargs.update({"id": run_id, "resume": "must"})
+    else:
+        init_kwargs["name"] = f"{task_name}-test-eval"
+        init_kwargs["job_type"] = "eval"
+
+    owns_run = wandb.run is None
+    run = wandb.init(**init_kwargs) if owns_run else wandb.run
+    if run is None:
+        return False
+
+    try:
+        raw_ov = raw_summary.get("overall", {})
+        gate_ov = gated_summary.get("overall", {})
+        summary_updates: dict[str, Any] = {
+            "test/num_scans": int(gated_summary.get("num_scans", 0)),
+            "test/included_structures": int(gated_summary.get("included_structure_count", 0)),
+            "test/raw_dice": raw_ov.get("dice"),
+            "test/raw_nsd_2mm": raw_ov.get("nsd_2mm"),
+            "test/raw_nsd_3mm": raw_ov.get("nsd_3mm"),
+            "test/gated_dice": gate_ov.get("dice"),
+            "test/gated_nsd_2mm": gate_ov.get("nsd_2mm"),
+            "test/gated_nsd_3mm": gate_ov.get("nsd_3mm"),
+        }
+        if extra_summary:
+            for key, val in extra_summary.items():
+                summary_updates[f"test/{key}"] = val
+        for key, val in summary_updates.items():
+            run.summary[key] = val
+
+        # Per-structure table (raw vs gated).
+        struct_cols = [
+            "structure",
+            "class_id",
+            "scans",
+            "included",
+            "raw_dice",
+            "gated_dice",
+            "gated_dice_std",
+            "gated_nsd_2mm",
+            "gated_nsd_3mm",
+        ]
+        struct_data: list[list[Any]] = []
+        raw_ps = raw_summary.get("per_structure", {})
+        gate_ps = gated_summary.get("per_structure", {})
+        for name, ginfo in gate_ps.items():
+            rinfo = raw_ps.get(name, {})
+            struct_data.append(
+                [
+                    name,
+                    int(ginfo.get("class_id", 0)),
+                    int(ginfo.get("scans", 0)),
+                    bool(ginfo.get("included_in_mean", True)),
+                    rinfo.get("dice"),
+                    ginfo.get("dice"),
+                    ginfo.get("dice_std"),
+                    ginfo.get("nsd_2mm"),
+                    ginfo.get("nsd_3mm"),
+                ]
+            )
+        log_payload: dict[str, Any] = {
+            "test/per_structure_table": wandb.Table(columns=struct_cols, data=struct_data),
+        }
+
+        if per_case_rows:
+            case_cols = ["case_id", "rank_tag", "mean_dice", "nsd_2mm", "nsd_3mm", "absent_fp", "infer_s"]
+            case_data = [[row.get(col) for col in case_cols] for row in per_case_rows]
+            log_payload["test/per_case_table"] = wandb.Table(columns=case_cols, data=case_data)
+            dices = [float(r["mean_dice"]) for r in per_case_rows if r.get("mean_dice") is not None]
+            if dices:
+                arr = np.asarray(dices, dtype=np.float64)
+                run.summary["test/case_dice_median"] = float(np.median(arr))
+                run.summary["test/case_dice_q25"] = float(np.percentile(arr, 25))
+                run.summary["test/case_dice_q75"] = float(np.percentile(arr, 75))
+                run.summary["test/case_dice_min"] = float(np.min(arr))
+                run.summary["test/case_dice_max"] = float(np.max(arr))
+
+        if qualitative_images:
+            log_payload["test/qualitative_review_grids"] = [
+                wandb.Image(img_rgb, caption=cap) for cap, img_rgb in qualitative_images
+            ]
+
+        wandb.log(log_payload)
+        return True
+    finally:
+        if owns_run:
+            run.finish()
+
+
 __all__ = [
     "CLASS_COLOR_PALETTE",
     "ERROR_CONF_COLOR",
@@ -321,6 +430,7 @@ __all__ = [
     "build_wandb_segmentation_images",
     "class_color_for_id",
     "compute_mask_contour",
+    "log_test_eval_to_wandb",
     "log_wandb_checkpoint_artifact",
     "normalize_slice_to_uint8",
     "render_error_map_rgb",
