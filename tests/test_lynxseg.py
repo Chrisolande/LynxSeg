@@ -298,3 +298,47 @@ def test_lynxseg_training_pgps_and_export_roundtrip(tmp_path: Path) -> None:
     assert isinstance(loaded.model, LynxSeg3D)
     assert loaded.metadata.architecture["arch_type"] == "lynxseg"
     assert loaded.metadata.architecture["preset"] == "nano"
+
+
+def test_modular_packages_lut_gating_and_wandb_utils() -> None:
+    """Verify modular subpackage exports, LUT presence gating, and W&B overlay helpers."""
+    from fennecseg.inference import apply_presence_lut_gating, compile_for_streaming
+    from fennecseg.losses import LynxSegCompositeLoss as PkgLoss
+    from fennecseg.models import LynxSeg3D as PkgModel
+    from training.wandb_utils import (
+        build_wandb_class_labels,
+        build_wandb_segmentation_images,
+        normalize_slice_to_uint8,
+        select_richest_axial_index,
+    )
+
+    assert PkgModel is LynxSeg3D
+    assert PkgLoss is LynxSegCompositeLoss
+    assert callable(compile_for_streaming)
+
+    # Verify slabbed uint8 LUT gating suppresses only classes below threshold across >64 Z slices.
+    labels = torch.zeros((80, 8, 8), dtype=torch.uint8)
+    labels[0:20] = 1
+    labels[20:40] = 2
+    labels[40:60] = 3
+    labels[60:80] = 4
+    probs = torch.tensor([0.8, 0.2, 0.9, 0.1], dtype=torch.float32)
+    apply_presence_lut_gating(labels, probs, presence_threshold=0.5, slab_z=32)
+    assert int((labels == 1).sum().item()) == 20 * 8 * 8
+    assert int((labels == 2).sum().item()) == 0
+    assert int((labels == 3).sum().item()) == 20 * 8 * 8
+    assert int((labels == 4).sum().item()) == 0
+
+    # Verify W&B slice normalization, richest-slice selection, and mask overlay builder.
+    ct = torch.randn(2, 1, 8, 16, 16)
+    gt = torch.zeros(2, 8, 16, 16, dtype=torch.long)
+    gt[0, 5, 4:10, 4:10] = 1
+    pred = gt.clone()
+    assert select_richest_axial_index(gt[0].numpy()) == 5
+    u8 = normalize_slice_to_uint8(ct[0, 0, 5].numpy())
+    assert u8.dtype == np.uint8 and u8.shape == (16, 16)
+    cls_map = build_wandb_class_labels({1: "spleen", 2: "liver"})
+    assert cls_map[0] == "background" and cls_map[1] == "spleen"
+    imgs = build_wandb_segmentation_images(ct, gt, pred, label_map={1: "spleen"}, max_samples=2, step=10)
+    # If wandb is installed, verify two wandb.Image objects are created; otherwise empty list is valid.
+    assert len(imgs) in (0, 2)

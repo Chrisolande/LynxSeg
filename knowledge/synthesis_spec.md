@@ -1,7 +1,7 @@
 # Clean-Room Replacement Architecture & Fast Training Specification
 
-> **Status:** Draft Specification (Step 3 Synthesis — Pending User Approval Before Step 4 Implementation)  
-> **Grounded In:** Full LaTeX source extractions of 7 papers in `knowledge/papers/` + audit of `fennecseg/` & `training/` + empirical Run 1 scoreboard.
+> **Status:** Implemented & Verified on Kaggle T4×2 (`LynxSeg3D`, `abdomen14` 109-scan test evaluated)  
+> **Grounded In:** Full LaTeX source extractions of 7 papers in `knowledge/papers/` + audit of `fennecseg/` & `training/` + live Kaggle T4 silicon profiling + empirical 109-scan `abdomen14` results.
 
 ---
 
@@ -193,3 +193,27 @@ Please confirm these **4 choices** so we lock the spec cleanly before writing co
 2. **Backbone Tier:** Start with **`Tier-BaseD` (10.14M params, 157.5 GFLOPs — best accuracy/T4-speed sweet spot)**, or ultra-compact **`Tier-Base` (6.76M, 139.2 GFLOPs)**?
 3. **Task Scope:** Train **`abdomen14` first** (direct apples-to-apples test against your `0.8576` Run 1 and Paper `0.884`!), OR go straight to **one unified 47-class model** (`abdomen14 + spine26 + thorax7` together)?
 4. **Pure From-Scratch vs. CWD Distillation:** Start **100% pure from-scratch** (zero external weights, ~6–10h on T4×2), or also wire optional **3D Logits-CWD** (`2011.13256`) so you can distill a `Nano (1.69M)` CPU model afterward?
+
+---
+
+## 8. Hardware-Verified Implementation & Empirical `abdomen14` Results
+
+### 8.1 T4 Silicon Profiling Corrections (Overruling Paper FLOPs)
+Live benchmarking on Kaggle `Tesla T4` (`scripts/bench_lynxseg_gpu.py`) revealed three critical hardware realities that shaped the final shipped **`LynxSeg3D`** (`fennecseg/models/lynxseg.py`):
+1. **Dense `FastResBlock3D` > 3D Depthwise Convs on T4:** 3D depthwise `groups=C` convolutions missed T4 FP16 Tensor Cores (`900 ms / 8.22 GB`). Replacing them with dense `FastResBlock3D` + `InstanceNorm3d` + `SiLU(inplace=True)` + `GRN3D` on `6/12 mm` cut VRAM in half and delivered **2.53× faster Phase-1 throughput** (`base_d`: `12.03M`, `base`: `7.76M`, `nano`: `3.76M`).
+2. **`NCDHW` > `channels_last_3d` on T4:** `channels_last_3d=True` (`NDHWC`) measured `1.49×` slower on Tesla T4 (`890 ms` vs `598 ms`); `channels_last_3d=False` is the default.
+3. **`3mm` `soft-clDice (k=3)`:** Moving `SoftClDice3DLoss` from `1.5mm` (`128³`) to the `3mm` (`1/2`) deep-supervision head avoided ~`6 GB` of `int64` `max_pool3d` backward index VRAM (`+0.07 GB` overhead).
+
+### 8.2 Single-T4 Benchmark & 109-Scan `abdomen14` Test Scoreboard
+- **Training throughput (1× T4, `NCDHW`):** FennecSeg `128³ bs=2` = `3.00 patch/s` (`4.55 GB`); LynxSeg `BaseD` P1 `96³ bs=4` = **`7.60 patch/s`** (`3.81 GB`), P2 `128³ bs=2` = `2.96 patch/s` (`4.48 GB`).
+- **Feature-Ring Streaming Inference (`300×256×256 @ 1.5mm`, `160³`, `step=0.8`):** `2.06 / 2.09 / 2.15 s` at **`3.14 / 3.14 / 3.15 GB`** flat across `15 / 27 / 47` classes.
+- **109-Scan `abdomen14` Held-Out Test Results (`best.pt`, `step=43250`, 1 single 9.5h Kaggle T4×2 run, `outputs/lynxseg_abdomen14_test_eval_109.json`):**
+
+| Model | Training | Params | Dice ↑ | NSD 2mm ↑ | NSD 3mm ↑ | Absent FPs ↓ |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| FennecSeg Run 1 Raw | 1 run (5.6h, T4×2) | 17.98M | 0.8376 | 0.8469 | 0.8957 | 35 |
+| FennecSeg Run 1 + `337.5 mm³` Filter | 1 run (5.6h, T4×2) | 17.98M | 0.8576 | 0.8654 | 0.9141 | — |
+| FennecSeg Paper `0.3.0` (no filter) | 3 runs (37h, RTX 4070) | 17.98M | 0.869 | 0.886 | — | — |
+| **LynxSeg `BaseD` Raw** | **1 run (9.5h, T4×2)** | **12.03M** | **0.8713** | **0.8889** | **0.9317** | 18 |
+| **LynxSeg `BaseD` + Presence Gate (`0.5`)** | **1 run (9.5h, T4×2)** | **12.03M** | **0.8779** | **0.8941** | **0.9357** | **6** |
+| FennecSeg Paper `0.3.0` (`337.5 mm³` filter) | 3 runs (37h, RTX 4070) | 17.98M | 0.884 | 0.900 | 0.936 | — |

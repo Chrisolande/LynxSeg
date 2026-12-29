@@ -196,9 +196,9 @@ def cmd_run(
 @app.command("lynxseg")
 def cmd_lynxseg(
     task: Annotated[str, typer.Option("--task", help="Task name (abdomen14, spine26, thorax7).")] = "abdomen14",
-    preset: Annotated[str, typer.Option("--preset", help="LynxSeg3D preset: base_d (10.1M), base (6.8M), nano (1.7M).")] = "base_d",
+    preset: Annotated[str, typer.Option("--preset", help="LynxSeg3D preset: base_d (12.0M), base (7.8M), nano (3.8M).")] = "base_d",
     dest_root: Annotated[Path, typer.Option("--dest-root", help="Root dir in /tmp for TotalSegmentator v3.")] = Path("/tmp/totalseg_v3"),
-    output_dir: Annotated[Path, typer.Option("--output-dir", help="Checkpoint and log output directory.")] = Path("/kaggle/working/runs/lynxseg_abdomen14"),
+    output_dir: Annotated[Path | None, typer.Option("--output-dir", help="Checkpoint and log output directory (defaults to /kaggle/working/runs/lynxseg_<task>).")] = None,
     budget_hours: Annotated[float, typer.Option("--budget-hours", help="Total 1-session PGPS wall-clock budget in hours.")] = 9.5,
     session_hours: Annotated[float, typer.Option("--session-hours", help="Soft wall-clock stop limit for this Kaggle session.")] = 10.5,
     phase1_patch_size: Annotated[int, typer.Option("--phase1-patch-size", help="PGPS Phase 1 isotropic patch size (96).")] = 96,
@@ -222,6 +222,9 @@ def cmd_lynxseg(
     wandb_project: Annotated[str, typer.Option("--wandb-project", help="W&B project name.")] = "lynxseg",
     wandb_entity: Annotated[str | None, typer.Option("--wandb-entity", help="W&B entity.")] = None,
     wandb_run_name: Annotated[str | None, typer.Option("--wandb-run-name", help="Optional W&B run name.")] = None,
+    wandb_log_images: Annotated[bool, typer.Option("--wandb-log-images/--no-wandb-log-images", help="Log interactive W&B segmentation mask overlays during validation.")] = True,
+    wandb_log_checkpoints: Annotated[bool, typer.Option("--wandb-log-checkpoints/--no-wandb-log-checkpoints", help="Upload best/final checkpoints as W&B Model Artifacts.")] = False,
+    warm_start: Annotated[Path | None, typer.Option("--warm-start", help="Optional checkpoint path for cross-task warm-start (e.g. abdomen14 best.pt).")] = None,
     num_processes: Annotated[int, typer.Option("--num-processes", help="Number of GPUs for Accelerate DDP.")] = 2,
     pack_workers: Annotated[int, typer.Option("--pack-workers", help="CPU workers for .npy pre-packing.")] = 4,
     compile_model: Annotated[bool, typer.Option("--compile-model/--no-compile-model", help="Enable torch.compile during DDP training.")] = True,
@@ -232,6 +235,7 @@ def cmd_lynxseg(
 ) -> None:
     """Run clean-room LynxSeg3D 1-session PGPS training on Kaggle T4x2."""
     load_kaggle_secrets_if_available()
+    resolved_output_dir = output_dir if output_dir is not None else Path(f"/kaggle/working/runs/lynxseg_{task}")
     hf_ok = bool(os.environ.get("HF_TOKEN"))
     wandb_ok = bool(os.environ.get("WANDB_API_KEY"))
     print(f"[secrets] HF_TOKEN={'set' if hf_ok else 'MISSING'} WANDB_API_KEY={'set' if wandb_ok else 'MISSING'}", flush=True)
@@ -255,20 +259,20 @@ def cmd_lynxseg(
             )
 
     data_root = packed_dir if (packed_dir / "intensity_stats.json").is_file() else raw_dir
-    stats_path = output_dir / "intensity_stats.json"
+    stats_path = resolved_output_dir / "intensity_stats.json"
     if not stats_path.is_file():
         packed_stats = packed_dir / "intensity_stats.json"
         if packed_stats.is_file():
             stats_path = packed_stats
         else:
-            output_dir.mkdir(parents=True, exist_ok=True)
+            resolved_output_dir.mkdir(parents=True, exist_ok=True)
             task_spec = load_task_spec(DEFAULT_TASKS_YAML, task)
             train_cases = discover_totalseg_cases(data_root, split="train")
             compute_intensity_stats(train_cases, task_spec, max_cases=None, save_path=stats_path)
 
     resume_ckpt: Path | None = None
-    if auto_resume and hub_checkpoint_repo and hf_ok:
-        resume_ckpt = try_download_hf_resume(hub_checkpoint_repo, task, output_dir)
+    if auto_resume and warm_start is None and hub_checkpoint_repo and hf_ok:
+        resume_ckpt = try_download_hf_resume(hub_checkpoint_repo, task, resolved_output_dir)
 
     cmd = [
         sys.executable,
@@ -281,7 +285,7 @@ def cmd_lynxseg(
         "--data-root",
         str(data_root),
         "--output-dir",
-        str(output_dir),
+        str(resolved_output_dir),
         "--task",
         task,
         "--model-arch",
@@ -343,6 +347,8 @@ def cmd_lynxseg(
         hub_checkpoint_repo,
         "--wandb-project",
         wandb_project,
+        "--wandb-log-images" if wandb_log_images else "--no-wandb-log-images",
+        "--wandb-log-checkpoints" if wandb_log_checkpoints else "--no-wandb-log-checkpoints",
         "--compile-model" if compile_model else "--no-compile-model",
         "--channels-last-3d" if channels_last_3d else "--no-channels-last-3d",
     ]
@@ -352,12 +358,14 @@ def cmd_lynxseg(
         cmd.extend(["--wandb-entity", wandb_entity])
     if wandb_run_name:
         cmd.extend(["--wandb-run-name", wandb_run_name])
-    if resume_ckpt is not None:
+    if warm_start is not None:
+        cmd.extend(["--warm-start", str(warm_start)])
+    elif resume_ckpt is not None:
         cmd.extend(["--resume", str(resume_ckpt)])
     if max_steps is not None:
         cmd.extend(["--max-steps", str(max_steps)])
 
-    tmp_dir = output_dir.parent / "tmp"
+    tmp_dir = resolved_output_dir.parent / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env.pop("WANDB_SERVICE", None)
@@ -365,8 +373,8 @@ def cmd_lynxseg(
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("OMP_NUM_THREADS", "2")
     env.setdefault("TMPDIR", str(tmp_dir))
-    env.setdefault("WANDB_DIR", str(output_dir / "wandb"))
-    env.setdefault("HF_HOME", str(output_dir.parent / "hf_cache"))
+    env.setdefault("WANDB_DIR", str(resolved_output_dir / "wandb"))
+    env.setdefault("HF_HOME", str(resolved_output_dir.parent / "hf_cache"))
 
     print("[launch]", " ".join(cmd), flush=True)
     result = subprocess.run(cmd, env=env, check=False)

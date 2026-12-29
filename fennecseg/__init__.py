@@ -10,6 +10,8 @@ import torch
 
 from fennecseg.inference import (
     InferenceConfig,
+    apply_presence_lut_gating,
+    compile_for_streaming,
     predict_array,
     predict_volume,
     streaming_feature_ring_inference,
@@ -229,7 +231,9 @@ __all__ = [
     "SoftClDice3DLoss",
     "VolumeData",
     "VolumeGeometry",
+    "apply_presence_lut_gating",
     "build_lynxseg",
+    "compile_for_streaming",
     "compute_min_voxels",
     "count_parameters",
     "filter_small_components",

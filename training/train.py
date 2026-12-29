@@ -52,6 +52,10 @@ from training.scheduler import (
     build_adamw_optimizer,
     build_optimizer,
 )
+from training.wandb_utils import (
+    build_wandb_segmentation_images,
+    log_wandb_checkpoint_artifact,
+)
 
 DEFAULT_TASKS_YAML = Path(__file__).resolve().parent.parent / "configs" / "tasks.yaml"
 
@@ -128,6 +132,9 @@ class TrainConfig:
     wandb_entity: str | None = None
     wandb_run_name: str | None = None
     wandb_run_id: str | None = None
+    wandb_log_images: bool = True
+    wandb_image_max_samples: int = 2
+    wandb_log_checkpoints: bool = False
     device: str = "auto"
 
     def effective_budget_seconds(self) -> float:
@@ -382,6 +389,8 @@ def evaluate_val_loss(
     max_batches: int = 10,
     use_channels_last_3d: bool = False,
     val_seed: int = 12345,
+    vis_out: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
+    vis_max_samples: int = 2,
 ) -> dict[str, float]:
     """Compute deterministic val loss + exact argmax C x C confusion-matrix mean foreground Dice."""
     was_training = model.training
@@ -393,6 +402,8 @@ def evaluate_val_loss(
     conf_mat = torch.zeros((num_classes, num_classes), device=accelerator.device, dtype=torch.int64)
     totals = torch.zeros(3, device=accelerator.device, dtype=torch.float32)
     count = 0
+    best_vis_fg = -1
+    best_vis_batch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     with torch.inference_mode():
         for images, targets in val_loader:
             images = images.to(accelerator.device, non_blocking=True)
@@ -412,11 +423,23 @@ def evaluate_val_loss(
                 else:
                     logits = model(images)
                     total_loss, ce_loss, dice_loss = criterion.forward_with_components(logits, targets)
-            preds = logits.argmax(dim=1).reshape(-1)
+            pred_vol = logits.argmax(dim=1)
+            preds = pred_vol.reshape(-1)
             tgts = targets.long().reshape(-1)
             valid = (tgts >= 0) & (tgts < num_classes)
             idx = tgts[valid] * num_classes + preds[valid]
             conf_mat.view(-1).scatter_add_(0, idx, torch.ones_like(idx, dtype=torch.int64))
+
+            if vis_out is not None:
+                fg_voxels = int((targets > 0).sum().item())
+                if fg_voxels > best_vis_fg:
+                    best_vis_fg = fg_voxels
+                    n_keep = max(1, int(vis_max_samples))
+                    best_vis_batch = (
+                        images[:n_keep].detach().cpu(),
+                        targets[:n_keep].detach().cpu(),
+                        pred_vol[:n_keep].detach().cpu(),
+                    )
 
             totals[0] += total_loss.detach()
             totals[1] += ce_loss.detach()
@@ -424,6 +447,8 @@ def evaluate_val_loss(
             count += 1
             if count >= max_batches:
                 break
+    if vis_out is not None and best_vis_batch is not None:
+        vis_out.append(best_vis_batch)
     if was_training:
         model.train()
     denom = max(count, 1)
@@ -773,6 +798,15 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
                 thread = threading.Thread(target=run_upload, name=f"ckpt-sync-{filename}", daemon=True)
                 thread.start()
                 sync_threads.append(thread)
+        if config.wandb_project and config.wandb_log_checkpoints and filename in {"best.pt", "final.pt"}:
+            alias = "best" if filename == "best.pt" else "final"
+            log_wandb_checkpoint_artifact(
+                ckpt,
+                task_name=task_spec.name,
+                step=step,
+                aliases=(alias, "latest"),
+                metadata={"best_val_loss": best_val_loss},
+            )
         return ckpt
 
     scheduler.start()
@@ -863,8 +897,17 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
             if val_loader is not None and config.eval_interval_steps > 0 and step % config.eval_interval_steps == 0:
                 if accelerator.is_main_process:
                     eval_model = ema.ema_model if ema is not None else accelerator.unwrap_model(model)
+                    vis_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+                    capture_vis = bool(config.wandb_project and config.wandb_log_images)
                     val_m = evaluate_val_loss(
-                        eval_model, val_loader, criterion, accelerator, config.val_steps, use_cl3d
+                        eval_model,
+                        val_loader,
+                        criterion,
+                        accelerator,
+                        config.val_steps,
+                        use_cl3d,
+                        vis_out=vis_batches if capture_vis else None,
+                        vis_max_samples=config.wandb_image_max_samples,
                     )
                     print(
                         f"[val   {step:6d}] val_loss={val_m['val_loss']:.4f} val_ce={val_m['val_ce']:.4f} "
@@ -895,15 +938,25 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
                             import wandb
 
                             if wandb.run is not None:
-                                wandb.log(
-                                    {
-                                        "eval/validation_history": wandb.Table(
-                                            columns=["step", "elapsed_s", "val_loss", "val_ce", "val_dice", "val_mean_dice"],
-                                            data=val_table_rows,
-                                        )
-                                    },
-                                    step=step,
-                                )
+                                wb_payload: dict[str, Any] = {
+                                    "eval/validation_history": wandb.Table(
+                                        columns=["step", "elapsed_s", "val_loss", "val_ce", "val_dice", "val_mean_dice"],
+                                        data=val_table_rows,
+                                    )
+                                }
+                                if vis_batches:
+                                    vis_imgs, vis_tgts, vis_preds = vis_batches[0]
+                                    wb_imgs = build_wandb_segmentation_images(
+                                        vis_imgs,
+                                        vis_tgts,
+                                        vis_preds,
+                                        label_map=task_spec.label_map,
+                                        max_samples=config.wandb_image_max_samples,
+                                        step=step,
+                                    )
+                                    if wb_imgs:
+                                        wb_payload["val/segmentation_overlays"] = wb_imgs
+                                wandb.log(wb_payload, step=step)
                         except ImportError:
                             pass
                     if best_val_loss is None or val_m["val_loss"] < best_val_loss:
