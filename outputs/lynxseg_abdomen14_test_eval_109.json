@@ -1,0 +1,371 @@
+{
+  "step": 43250,
+  "raw_absent_fp_cases": 18,
+  "gate_absent_fp_cases": 6,
+  "raw": {
+    "num_scans": 109,
+    "included_structure_count": 14,
+    "included_structures": [
+      "spleen",
+      "kidney_right",
+      "kidney_left",
+      "gallbladder",
+      "liver",
+      "stomach",
+      "pancreas",
+      "adrenal_gland_right",
+      "adrenal_gland_left",
+      "esophagus",
+      "duodenum",
+      "aorta",
+      "inferior_vena_cava",
+      "portal_vein_and_splenic_vein"
+    ],
+    "excluded_structures": [],
+    "overall": {
+      "dice": 0.8712959206270909,
+      "nsd_2mm": 0.888885086954389,
+      "nsd_3mm": 0.9316870381630685,
+      "num_structures": 14
+    },
+    "per_structure": {
+      "spleen": {
+        "class_id": 1,
+        "scans": 78,
+        "included_in_mean": true,
+        "dice": 0.9575997365414894,
+        "dice_std": 0.09763285911164608,
+        "nsd_2mm": 0.9386481729019411,
+        "nsd_2mm_std": 0.12257449110027703,
+        "nsd_3mm": 0.9686830911448737,
+        "nsd_3mm_std": 0.09894502007467108
+      },
+      "kidney_right": {
+        "class_id": 2,
+        "scans": 77,
+        "included_in_mean": true,
+        "dice": 0.8754991090132497,
+        "dice_std": 0.2625068046175591,
+        "nsd_2mm": 0.8795334157078181,
+        "nsd_2mm_std": 0.2613850347278726,
+        "nsd_3mm": 0.9020713693421176,
+        "nsd_3mm_std": 0.2564703325083067
+      },
+      "kidney_left": {
+        "class_id": 3,
+        "scans": 82,
+        "included_in_mean": true,
+        "dice": 0.8710399070947388,
+        "dice_std": 0.2421788418225522,
+        "nsd_2mm": 0.8766898946592514,
+        "nsd_2mm_std": 0.23761895986656717,
+        "nsd_3mm": 0.9063190353216337,
+        "nsd_3mm_std": 0.2309828400125505
+      },
+      "gallbladder": {
+        "class_id": 4,
+        "scans": 65,
+        "included_in_mean": true,
+        "dice": 0.8063374748437003,
+        "dice_std": 0.28649053461871216,
+        "nsd_2mm": 0.8201673895424748,
+        "nsd_2mm_std": 0.2814842843123908,
+        "nsd_3mm": 0.8782963404690661,
+        "nsd_3mm_std": 0.25663216484209794
+      },
+      "liver": {
+        "class_id": 5,
+        "scans": 84,
+        "included_in_mean": true,
+        "dice": 0.9506576741000851,
+        "dice_std": 0.14791539136344867,
+        "nsd_2mm": 0.9168228237017688,
+        "nsd_2mm_std": 0.14457431156175807,
+        "nsd_3mm": 0.9544985002164371,
+        "nsd_3mm_std": 0.13398992853267155
+      },
+      "stomach": {
+        "class_id": 6,
+        "scans": 81,
+        "included_in_mean": true,
+        "dice": 0.897695536372112,
+        "dice_std": 0.19551249190096626,
+        "nsd_2mm": 0.8446658904530443,
+        "nsd_2mm_std": 0.21774750091485662,
+        "nsd_3mm": 0.8977251962757647,
+        "nsd_3mm_std": 0.20567494348669854
+      },
+      "pancreas": {
+        "class_id": 7,
+        "scans": 76,
+        "included_in_mean": true,
+        "dice": 0.8587329140453652,
+        "dice_std": 0.17468539175492054,
+        "nsd_2mm": 0.875048583038061,
+        "nsd_2mm_std": 0.15050504474669246,
+        "nsd_3mm": 0.9438825260083409,
+        "nsd_3mm_std": 0.1207345907121815
+      },
+      "adrenal_gland_right": {
+        "class_id": 8,
+        "scans": 78,
+        "included_in_mean": true,
+        "dice": 0.8208686221044803,
+        "dice_std": 0.21338730011173757,
+        "nsd_2mm": 0.914003532757737,
+        "nsd_2mm_std": 0.1943122241684179,
+        "nsd_3mm": 0.9469849796973434,
+        "nsd_3mm_std": 0.16012329825693372
+      },
+      "adrenal_gland_left": {
+        "class_id": 9,
+        "scans": 78,
+        "included_in_mean": true,
+        "dice": 0.8105916599945905,
+        "dice_std": 0.23359967038055768,
+        "nsd_2mm": 0.8960067341982224,
+        "nsd_2mm_std": 0.21624906828027007,
+        "nsd_3mm": 0.9280940180846017,
+        "nsd_3mm_std": 0.1965921517160526
+      },
+      "esophagus": {
+        "class_id": 10,
+        "scans": 90,
+        "included_in_mean": true,
+        "dice": 0.8791264218057868,
+        "dice_std": 0.13478851318806034,
+        "nsd_2mm": 0.9300387995774598,
+        "nsd_2mm_std": 0.13175415675001947,
+        "nsd_3mm": 0.9671205148977668,
+        "nsd_3mm_std": 0.11348590926024052
+      },
+      "duodenum": {
+        "class_id": 11,
+        "scans": 76,
+        "included_in_mean": true,
+        "dice": 0.802429653268496,
+        "dice_std": 0.20768625954106693,
+        "nsd_2mm": 0.7896991152478302,
+        "nsd_2mm_std": 0.20806697343371977,
+        "nsd_3mm": 0.8797228799042006,
+        "nsd_3mm_std": 0.1951410791484181
+      },
+      "aorta": {
+        "class_id": 12,
+        "scans": 92,
+        "included_in_mean": true,
+        "dice": 0.9374264411792983,
+        "dice_std": 0.0871702011723176,
+        "nsd_2mm": 0.9542878717613751,
+        "nsd_2mm_std": 0.09389156722041828,
+        "nsd_3mm": 0.9775935302247205,
+        "nsd_3mm_std": 0.06452197816541623
+      },
+      "inferior_vena_cava": {
+        "class_id": 13,
+        "scans": 85,
+        "included_in_mean": true,
+        "dice": 0.9065525030414154,
+        "dice_std": 0.12466546238521153,
+        "nsd_2mm": 0.9190575976352405,
+        "nsd_2mm_std": 0.12681003675206992,
+        "nsd_3mm": 0.9591573613706361,
+        "nsd_3mm_std": 0.09928504485236762
+      },
+      "portal_vein_and_splenic_vein": {
+        "class_id": 14,
+        "scans": 74,
+        "included_in_mean": true,
+        "dice": 0.8235852353744664,
+        "dice_std": 0.20084348243597563,
+        "nsd_2mm": 0.8897213961792214,
+        "nsd_2mm_std": 0.18539223185280318,
+        "nsd_3mm": 0.9334691913254577,
+        "nsd_3mm_std": 0.15036970438722744
+      }
+    }
+  },
+  "gate": {
+    "num_scans": 109,
+    "included_structure_count": 14,
+    "included_structures": [
+      "spleen",
+      "kidney_right",
+      "kidney_left",
+      "gallbladder",
+      "liver",
+      "stomach",
+      "pancreas",
+      "adrenal_gland_right",
+      "adrenal_gland_left",
+      "esophagus",
+      "duodenum",
+      "aorta",
+      "inferior_vena_cava",
+      "portal_vein_and_splenic_vein"
+    ],
+    "excluded_structures": [],
+    "overall": {
+      "dice": 0.8778693163002266,
+      "nsd_2mm": 0.8941085718219215,
+      "nsd_3mm": 0.9357387202118522,
+      "num_structures": 14
+    },
+    "per_structure": {
+      "spleen": {
+        "class_id": 1,
+        "scans": 78,
+        "included_in_mean": true,
+        "dice": 0.9575997365414894,
+        "dice_std": 0.09763285911164608,
+        "nsd_2mm": 0.9386481729019411,
+        "nsd_2mm_std": 0.12257449110027703,
+        "nsd_3mm": 0.9686830911448737,
+        "nsd_3mm_std": 0.09894502007467108
+      },
+      "kidney_right": {
+        "class_id": 2,
+        "scans": 74,
+        "included_in_mean": true,
+        "dice": 0.8992075260261503,
+        "dice_std": 0.23484286512172,
+        "nsd_2mm": 0.8994545679051603,
+        "nsd_2mm_std": 0.24041252767954868,
+        "nsd_3mm": 0.9188725640911976,
+        "nsd_3mm_std": 0.2372596734189606
+      },
+      "kidney_left": {
+        "class_id": 3,
+        "scans": 79,
+        "included_in_mean": true,
+        "dice": 0.9005181649667212,
+        "dice_std": 0.1909025571231434,
+        "nsd_2mm": 0.9039489009484063,
+        "nsd_2mm_std": 0.19073509402232006,
+        "nsd_3mm": 0.933629840349393,
+        "nsd_3mm_std": 0.17981116330659458
+      },
+      "gallbladder": {
+        "class_id": 4,
+        "scans": 63,
+        "included_in_mean": true,
+        "dice": 0.8186339363382515,
+        "dice_std": 0.27401053673304354,
+        "nsd_2mm": 0.8275720174867,
+        "nsd_2mm_std": 0.27498764752694815,
+        "nsd_3mm": 0.8802009883602282,
+        "nsd_3mm_std": 0.2652721156095385
+      },
+      "liver": {
+        "class_id": 5,
+        "scans": 83,
+        "included_in_mean": true,
+        "dice": 0.9523597143217232,
+        "dice_std": 0.15119181250910813,
+        "nsd_2mm": 0.9152397575115818,
+        "nsd_2mm_std": 0.15598221366445153,
+        "nsd_3mm": 0.9516255404649181,
+        "nsd_3mm_std": 0.1548186098116847
+      },
+      "stomach": {
+        "class_id": 6,
+        "scans": 80,
+        "included_in_mean": true,
+        "dice": 0.9089167305767634,
+        "dice_std": 0.16883073630350395,
+        "nsd_2mm": 0.8552242140837075,
+        "nsd_2mm_std": 0.19742571970876424,
+        "nsd_3mm": 0.9089467612292118,
+        "nsd_3mm_std": 0.18064095476282752
+      },
+      "pancreas": {
+        "class_id": 7,
+        "scans": 76,
+        "included_in_mean": true,
+        "dice": 0.8587329140453652,
+        "dice_std": 0.17468539175492054,
+        "nsd_2mm": 0.875048583038061,
+        "nsd_2mm_std": 0.15050504474669246,
+        "nsd_3mm": 0.9438825260083409,
+        "nsd_3mm_std": 0.1207345907121815
+      },
+      "adrenal_gland_right": {
+        "class_id": 8,
+        "scans": 78,
+        "included_in_mean": true,
+        "dice": 0.816543367544631,
+        "dice_std": 0.22644273525086703,
+        "nsd_2mm": 0.9063137917346625,
+        "nsd_2mm_std": 0.21900693663661622,
+        "nsd_3mm": 0.9337942248399218,
+        "nsd_3mm_std": 0.2046815022286283
+      },
+      "adrenal_gland_left": {
+        "class_id": 9,
+        "scans": 77,
+        "included_in_mean": true,
+        "dice": 0.8211188244101048,
+        "dice_std": 0.21594776897411755,
+        "nsd_2mm": 0.9076431852917058,
+        "nsd_2mm_std": 0.19185732785006657,
+        "nsd_3mm": 0.9401471871506357,
+        "nsd_3mm_std": 0.16678923633718687
+      },
+      "esophagus": {
+        "class_id": 10,
+        "scans": 89,
+        "included_in_mean": true,
+        "dice": 0.8890042467698969,
+        "dice_std": 0.09793185967674382,
+        "nsd_2mm": 0.9404886737300155,
+        "nsd_2mm_std": 0.08789889792036563,
+        "nsd_3mm": 0.9779870375370676,
+        "nsd_3mm_std": 0.048953465262789604
+      },
+      "duodenum": {
+        "class_id": 11,
+        "scans": 76,
+        "included_in_mean": true,
+        "dice": 0.8014898036444359,
+        "dice_std": 0.21112530256877668,
+        "nsd_2mm": 0.7875844535936948,
+        "nsd_2mm_std": 0.21514513747078604,
+        "nsd_3mm": 0.8764334062199903,
+        "nsd_3mm_std": 0.2074475891369263
+      },
+      "aorta": {
+        "class_id": 12,
+        "scans": 92,
+        "included_in_mean": true,
+        "dice": 0.9374264411792983,
+        "dice_std": 0.0871702011723176,
+        "nsd_2mm": 0.9542878717613751,
+        "nsd_2mm_std": 0.09389156722041828,
+        "nsd_3mm": 0.9775935302247205,
+        "nsd_3mm_std": 0.06452197816541623
+      },
+      "inferior_vena_cava": {
+        "class_id": 13,
+        "scans": 85,
+        "included_in_mean": true,
+        "dice": 0.9050337864638754,
+        "dice_std": 0.13452401695455188,
+        "nsd_2mm": 0.916344419340667,
+        "nsd_2mm_std": 0.142950497503138,
+        "nsd_3mm": 0.9550761940199749,
+        "nsd_3mm_std": 0.1274914657100159
+      },
+      "portal_vein_and_splenic_vein": {
+        "class_id": 14,
+        "scans": 74,
+        "included_in_mean": true,
+        "dice": 0.8235852353744664,
+        "dice_std": 0.20084348243597563,
+        "nsd_2mm": 0.8897213961792214,
+        "nsd_2mm_std": 0.18539223185280318,
+        "nsd_3mm": 0.9334691913254577,
+        "nsd_3mm_std": 0.15036970438722744
+      }
+    }
+  }
+}

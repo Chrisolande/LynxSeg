@@ -618,12 +618,17 @@ def cmd_pull(
         packed_dir = dest_root / f"packed_{pack_task}"
         pack_task_to_npy(raw_dir, packed_dir, pack_task, config_path, workers=workers, delete_raw=False)
     elif pack_task:
-        # Fast path: stream directly from zip into packed .npy without writing 36 GB of raw NIfTIs.
-        packed_dir = dest_root / f"packed_{pack_task}"
-        pack_zip_streaming(zip_path, packed_dir, pack_task, config_path, workers=workers)
+        # Extract only required structures (~15-20 GB), delete the 35 GB zip first,
+        # then pack to .npy while deleting raw case folders so peak /tmp stays <= ~75 GB.
+        required_structures = resolve_required_structures(config_path, tasks)
+        raw_dir = dest_root / "raw"
+        extract_zip_selective(zip_path, raw_dir, required_structures=required_structures)
         if not keep_zip:
             zip_path.unlink(missing_ok=True)
             print(f"[cleanup] Removed archive {zip_path}", flush=True)
+        packed_dir = dest_root / f"packed_{pack_task}"
+        pack_task_to_npy(raw_dir, packed_dir, pack_task, config_path, workers=workers, delete_raw=True)
+        shutil.rmtree(raw_dir, ignore_errors=True)
         p_train = discover_totalseg_cases(packed_dir, split="train")
         p_val = discover_totalseg_cases(packed_dir, split="val")
         p_test = discover_totalseg_cases(packed_dir, split="test")
