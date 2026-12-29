@@ -389,3 +389,26 @@ def test_wandb_triplane_review_grid_and_error_map() -> None:
 
     grids = build_wandb_error_grid_images(ct, gt, pred, label_map={1: "heart"}, max_samples=2, step=750)
     assert len(grids) in (0, 2)
+
+
+def test_losses_no_fp16_overflow_on_large_organs() -> None:
+    """Verify AsymmetricUnifiedFocalLoss and DiceCELoss never overflow when class area > 65,504 voxels."""
+    from lynxseg.losses import AsymmetricUnifiedFocalLoss, DiceCELoss
+
+    # 80,000 voxels (> float16 max 65,504) of foreground class 1 with near-perfect logits.
+    logits = torch.full((1, 3, 20, 64, 64), -8.0, dtype=torch.float32)
+    target = torch.zeros((1, 20, 64, 64), dtype=torch.long)
+    target[:, :19, :, :] = 1  # 77,824 voxels (> 65,504)
+    logits[:, 0, 19:, :, :] = 8.0
+    logits[:, 1, :19, :, :] = 8.0
+
+    uf = AsymmetricUnifiedFocalLoss(weight=0.5, delta=0.6, gamma=0.5, present_only=True)
+    dce = DiceCELoss(present_only=True)
+
+    _, ce_uf, tv_uf = uf.forward_with_components(logits, target)
+    _, ce_dc, dice_dc = dce.forward_with_components(logits, target)
+
+    assert torch.isfinite(tv_uf) and float(tv_uf.item()) < 0.05
+    assert torch.isfinite(ce_uf) and float(ce_uf.item()) < 0.05
+    assert torch.isfinite(dice_dc) and float(dice_dc.item()) < 0.01
+    assert torch.isfinite(ce_dc) and float(ce_dc.item()) < 0.01

@@ -71,7 +71,8 @@ class AsymmetricUnifiedFocalLoss(nn.Module):
             tgt_sum = probs_flat.new_zeros((num_classes,))
             tgt_sum.scatter_add_(0, safe_tgt_1d, valid_f.reshape(-1))
 
-            pred_sum = torch.bmm(probs_flat, valid_f.unsqueeze(-1)).sum(dim=0).squeeze(-1)
+            with torch.amp.autocast(device_type=probs_flat.device.type, enabled=False):
+                pred_sum = (probs_flat.float() * valid_f.float().unsqueeze(1)).sum(dim=(0, 2), dtype=torch.float32)
 
             fg_tp = tp[1:]
             fg_fp = (pred_sum[1:] - fg_tp).clamp_min(0.0)
