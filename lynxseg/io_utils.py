@@ -208,19 +208,29 @@ def select_largest_dicom_series(dicom_dir: Path) -> tuple[str, list[str]]:
     return best_uid, best_files
 
 
-def read_nifti(path: Path) -> VolumeData:
-    img = nib.load(str(path))
+def load_nifti_image(path: Path) -> nib.Nifti1Image:
+    """Load a NIfTI image using Intel ISA-L fast gzip decompression when available."""
+    if path.name.lower().endswith(".gz") and FAST_GZIP is not None:
+        raw_bytes = path.read_bytes()
+        nii_bytes = FAST_GZIP.decompress(raw_bytes)
+        return nib.Nifti1Image.from_bytes(nii_bytes)
+    return nib.load(str(path))
+
+
+def read_nifti(path: Path, dtype: np.dtype | None = np.float32) -> VolumeData:
+    img = load_nifti_image(path)
     dataobj = img.dataobj
     slope = getattr(dataobj, "slope", 1.0)
     inter = getattr(dataobj, "inter", 0.0)
     no_scaling = (slope is None or slope == 1.0) and (inter is None or inter == 0.0)
+    target_dtype = np.dtype(dtype) if dtype is not None else np.dtype(np.float32)
     if no_scaling and hasattr(dataobj, "get_unscaled"):
         raw = np.asarray(dataobj.get_unscaled())
         if raw.ndim == 4 and raw.shape[-1] == 1:
             raw = raw[..., 0]
-        data_xyz = raw.astype(np.float32, copy=False)
+        data_xyz = raw.astype(target_dtype, copy=False)
     else:
-        data_xyz = np.asarray(img.get_fdata(dtype=np.float32), dtype=np.float32)
+        data_xyz = np.asarray(img.get_fdata(dtype=np.float32), dtype=target_dtype)
         if data_xyz.ndim == 4 and data_xyz.shape[-1] == 1:
             data_xyz = data_xyz[..., 0]
     return reorient_to_ras(
@@ -228,7 +238,7 @@ def read_nifti(path: Path) -> VolumeData:
         affine_ras=np.asarray(img.affine, dtype=np.float64),
         source_format="nifti",
         nifti_header=img.header.copy(),
-        dtype=np.float32,
+        dtype=target_dtype,
     )
 
 
@@ -261,7 +271,7 @@ def read_dicom_series(dicom_dir: Path) -> VolumeData:
     return vol
 
 
-def read_volume(path: PathLike) -> VolumeData:
+def read_volume(path: PathLike, dtype: np.dtype | None = np.float32) -> VolumeData:
     """Load a 3D CT volume (NIfTI, DICOM directory, NRRD, or MHA/MHD) in canonical RAS (Z, Y, X)."""
     p = Path(path)
     if not p.exists():
@@ -269,7 +279,7 @@ def read_volume(path: PathLike) -> VolumeData:
     if p.is_dir():
         return read_dicom_series(p)
     if is_nifti_path(p):
-        return read_nifti(p)
+        return read_nifti(p, dtype=dtype)
     if is_sitk_path(p):
         return read_sitk_image(sitk.ReadImage(str(p)), source_format=p.suffix.lower().lstrip("."))
     raise ValueError(

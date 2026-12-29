@@ -258,6 +258,10 @@ def pack_single_case(args: tuple[str, str, str | None, str, dict[str, Any], bool
     rng = np.random.default_rng(seed)
 
     if ct_out.is_file() and lbl_out.is_file() and coords_out.is_file():
+        if delete_raw:
+            raw_case_dir = Path(image_path_str).parent
+            if raw_case_dir != out_dir and raw_case_dir.is_dir():
+                shutil.rmtree(raw_case_dir, ignore_errors=True)
         if not collect_fg:
             return case_id, None
         image = np.load(ct_out, mmap_mode="r")
@@ -323,8 +327,21 @@ def pack_task_to_npy(
     if meta_src.is_file():
         shutil.copy2(meta_src, packed_dir / "meta.csv")
 
-    all_cases = discover_totalseg_cases(raw_dir, split="all", val_holdout=val_holdout, seed=split_seed)
-    train_ids = {c.case_id for c in discover_totalseg_cases(raw_dir, split="train", val_holdout=val_holdout, seed=split_seed)}
+    all_raw = discover_totalseg_cases(raw_dir, split="all", val_holdout=val_holdout, seed=split_seed) if raw_dir.is_dir() else []
+    all_packed = discover_totalseg_cases(packed_dir, split="all", val_holdout=val_holdout, seed=split_seed) if packed_dir.is_dir() else []
+    merged_by_id = {rec.case_id: rec for rec in all_packed}
+    for rec in all_raw:
+        merged_by_id[rec.case_id] = rec
+    all_cases = [merged_by_id[cid] for cid in sorted(merged_by_id)]
+
+    train_pool = [rec for rec in all_cases if rec.split == "train"]
+    if val_holdout > 0 and len(train_pool) > val_holdout:
+        shuffled = list(train_pool)
+        random.Random(split_seed).shuffle(shuffled)
+        val_ids = {rec.case_id for rec in shuffled[:val_holdout]}
+        train_ids = {rec.case_id for rec in train_pool if rec.case_id not in val_ids}
+    else:
+        train_ids = {rec.case_id for rec in train_pool}
     task_dict = task_spec.model_dump()
 
     work_items = [
@@ -413,29 +430,45 @@ def pack_zip_case(
         fg = np.asarray(image[label > 0], dtype=np.float32)
     else:
         ct_img = decompress_nifti_bytes(WORKER_ZIP_HANDLE.read(ct_entry), ct_entry)
+        ct_affine = np.asarray(ct_img.affine, dtype=np.float64)
         ct_raw = np.asarray(ct_img.dataobj)
         if ct_raw.ndim == 4 and ct_raw.shape[-1] == 1:
             ct_raw = ct_raw[..., 0]
         ct_vol = reorient_to_ras(
             data_xyz=ct_raw,
-            affine_ras=np.asarray(ct_img.affine, dtype=np.float64),
+            affine_ras=ct_affine,
             source_format="nifti",
             dtype=np.float32,
         )
         image = ct_vol.array
-        label = np.zeros(image.shape, dtype=np.uint8)
+        label_xyz = np.zeros(ct_raw.shape, dtype=np.uint8)
+        fallback_masks: list[tuple[int, np.ndarray]] = []
         for class_id, seg_entry in seg_entries:
             seg_img = decompress_nifti_bytes(WORKER_ZIP_HANDLE.read(seg_entry), seg_entry)
             seg_raw = np.asarray(seg_img.dataobj)
             if seg_raw.ndim == 4 and seg_raw.shape[-1] == 1:
                 seg_raw = seg_raw[..., 0]
-            seg_vol = reorient_to_ras(
-                data_xyz=seg_raw,
-                affine_ras=np.asarray(seg_img.affine, dtype=np.float64),
-                source_format="nifti",
-                dtype=np.uint8,
-            )
-            label[seg_vol.array > 0] = class_id
+            if not seg_raw.any():
+                continue
+            seg_affine = np.asarray(seg_img.affine, dtype=np.float64)
+            if seg_raw.shape == label_xyz.shape and np.allclose(seg_affine, ct_affine, atol=1e-4):
+                label_xyz[seg_raw > 0] = class_id
+            else:
+                seg_vol = reorient_to_ras(
+                    data_xyz=seg_raw,
+                    affine_ras=seg_affine,
+                    source_format="nifti",
+                    dtype=np.uint8,
+                )
+                fallback_masks.append((class_id, seg_vol.array))
+        label = reorient_to_ras(
+            data_xyz=label_xyz,
+            affine_ras=ct_affine,
+            source_format="nifti",
+            dtype=np.uint8,
+        ).array
+        for class_id, seg_ras in fallback_masks:
+            label[seg_ras > 0] = class_id
 
         out_dir.mkdir(parents=True, exist_ok=True)
         if np.isfinite(image).all() and float(image.min()) >= -32768.0 and float(image.max()) <= 32767.0:
@@ -580,9 +613,24 @@ def cmd_pull(
     prefer_mirror: Annotated[bool, typer.Option("--prefer-mirror/--no-prefer-mirror", help="Try official Dropbox mirror before Zenodo.")] = True,
     keep_zip: Annotated[bool, typer.Option("--keep-zip/--no-keep-zip", help="Keep downloaded zip archive after extraction.")] = False,
     delete_raw_after_pack: Annotated[bool, typer.Option("--delete-raw-after-pack/--keep-raw-after-pack", help="Delete each raw case folder right after packing to .npy to save disk.")] = False,
+    pack_only: Annotated[bool, typer.Option("--pack-only/--no-pack-only", help="Skip download/extract and pack or resume from existing raw/ directory.")] = False,
     record_id: Annotated[str, typer.Option("--record-id", help="Zenodo record ID.")] = ZENODO_RECORD_ID,
 ) -> None:
     """Download TotalSegmentator v3.0.0, extract required files, and optionally pack to .npy."""
+    if pack_only:
+        if not pack_task:
+            raise typer.BadParameter("--pack-only requires --pack-task.")
+        raw_dir = dest_root / "raw"
+        packed_dir = dest_root / f"packed_{pack_task}"
+        pack_task_to_npy(raw_dir, packed_dir, pack_task, config_path, workers=workers, delete_raw=delete_raw_after_pack)
+        if delete_raw_after_pack:
+            shutil.rmtree(raw_dir, ignore_errors=True)
+        p_train = discover_totalseg_cases(packed_dir, split="train")
+        p_val = discover_totalseg_cases(packed_dir, split="val")
+        p_test = discover_totalseg_cases(packed_dir, split="test")
+        print(f"[verify] Discovered packed cases: train={len(p_train)} val={len(p_val)} test={len(p_test)}", flush=True)
+        return
+
     meta = fetch_zenodo_metadata(record_id)
     print(
         f"[zenodo] record={meta['record_id']} file={meta['filename']} size={meta['size_bytes'] / 1e9:.2f} GB "

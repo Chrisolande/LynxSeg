@@ -14,7 +14,7 @@ import torch
 from pydantic import BaseModel, Field, field_validator
 from torch.utils.data import DataLoader, Dataset
 
-from lynxseg.io_utils import read_volume
+from lynxseg.io_utils import is_nifti_path, load_nifti_image, read_volume, reorient_to_ras
 
 DEFAULT_PATCH_SIZE: tuple[int, int, int] = (128, 128, 128)
 DEFAULT_FG_PROB: float = 0.5
@@ -179,8 +179,24 @@ def load_array_zyx(path: Path, dtype: np.dtype | None = None) -> np.ndarray:
         with np.load(path) as data:
             arr = data[data.files[0]]
             return arr if dtype is None else np.asarray(arr, dtype=dtype)
-    arr = read_volume(path).array
+    arr = read_volume(path, dtype=dtype).array
     return arr if dtype is None else np.asarray(arr, dtype=dtype)
+
+
+def load_nifti_mask_xyz(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Decode a NIfTI mask in native (X, Y, Z) without float32 upcasting or RAS reorientation."""
+    img = load_nifti_image(path)
+    dataobj = img.dataobj
+    slope = getattr(dataobj, "slope", 1.0)
+    inter = getattr(dataobj, "inter", 0.0)
+    no_scaling = (slope is None or slope == 1.0) and (inter is None or inter == 0.0)
+    if no_scaling and hasattr(dataobj, "get_unscaled"):
+        raw = np.asarray(dataobj.get_unscaled())
+    else:
+        raw = np.asarray(img.get_fdata(dtype=np.float32))
+    if raw.ndim == 4 and raw.shape[-1] == 1:
+        raw = raw[..., 0]
+    return raw, np.asarray(img.affine, dtype=np.float64)
 
 
 def load_case_label(
@@ -189,28 +205,89 @@ def load_case_label(
     image_shape_zyx: tuple[int, int, int],
 ) -> np.ndarray:
     """Load a combined integer label volume matching ``task_spec.label_map``."""
+    out_dtype = np.uint8 if task_spec.num_classes <= 256 else np.int16
     if record.label_path is not None and record.label_path.is_file():
         raw_label = load_array_zyx(record.label_path, dtype=np.int32)
         if raw_label.max(initial=0) > task_spec.num_classes - 1 and task_spec.ts_to_model_id:
-            mapped = np.zeros(raw_label.shape, dtype=np.int16)
+            mapped = np.zeros(raw_label.shape, dtype=out_dtype)
             for ts_id, model_id in task_spec.ts_to_model_id.items():
                 mapped[raw_label == ts_id] = model_id
             return mapped
-        return raw_label.astype(np.int16, copy=False)
+        return raw_label.astype(out_dtype, copy=False)
 
     if record.seg_dir is not None and record.seg_dir.is_dir():
-        combined = np.zeros(image_shape_zyx, dtype=np.int16)
+        combined_ras: np.ndarray | None = None
+        combined_xyz: np.ndarray | None = None
+        ref_affine: np.ndarray | None = None
         for class_id, class_name in sorted(task_spec.label_map.items()):
             if class_id == 0:
                 continue
             mask_path = find_case_file(record.seg_dir, (f"{class_name}.nii.gz", f"{class_name}.nii", f"{class_name}.npy"))
             if mask_path is None:
                 continue
+            if combined_ras is None and is_nifti_path(mask_path):
+                seg_xyz, seg_affine = load_nifti_mask_xyz(mask_path)
+                if not seg_xyz.any():
+                    continue
+                if combined_xyz is None:
+                    combined_xyz = np.zeros(seg_xyz.shape, dtype=out_dtype)
+                    ref_affine = seg_affine
+                    combined_xyz[seg_xyz > 0] = class_id
+                    continue
+                if seg_xyz.shape == combined_xyz.shape and ref_affine is not None and np.allclose(seg_affine, ref_affine, atol=1e-4):
+                    combined_xyz[seg_xyz > 0] = class_id
+                    continue
+                # Affine or shape differs from previous masks: flush XYZ buffer to RAS to preserve exact class order.
+                combined_ras = reorient_to_ras(
+                    data_xyz=combined_xyz,
+                    affine_ras=ref_affine,
+                    source_format="nifti",
+                    dtype=out_dtype,
+                ).array
+                if combined_ras.shape != image_shape_zyx:
+                    raise ValueError(f"Mask shape {combined_ras.shape} != image shape {image_shape_zyx}")
+                combined_xyz = None
+                seg_ras = reorient_to_ras(
+                    data_xyz=seg_xyz,
+                    affine_ras=seg_affine,
+                    source_format="nifti",
+                    dtype=np.uint8,
+                ).array
+                if seg_ras.shape != image_shape_zyx:
+                    raise ValueError(f"Mask shape {seg_ras.shape} for {class_name} != image shape {image_shape_zyx}")
+                combined_ras[seg_ras > 0] = class_id
+                continue
+
+            if combined_ras is None:
+                if combined_xyz is not None and ref_affine is not None:
+                    combined_ras = reorient_to_ras(
+                        data_xyz=combined_xyz,
+                        affine_ras=ref_affine,
+                        source_format="nifti",
+                        dtype=out_dtype,
+                    ).array
+                    combined_xyz = None
+                else:
+                    combined_ras = np.zeros(image_shape_zyx, dtype=out_dtype)
             mask = load_array_zyx(mask_path, dtype=np.uint8)
             if mask.shape != image_shape_zyx:
                 raise ValueError(f"Mask shape {mask.shape} for {class_name} != image shape {image_shape_zyx}")
-            combined[mask > 0] = class_id
-        return combined
+            if mask.any():
+                combined_ras[mask > 0] = class_id
+
+        if combined_ras is not None:
+            return combined_ras
+        if combined_xyz is not None and ref_affine is not None:
+            combined_ras = reorient_to_ras(
+                data_xyz=combined_xyz,
+                affine_ras=ref_affine,
+                source_format="nifti",
+                dtype=out_dtype,
+            ).array
+            if combined_ras.shape != image_shape_zyx:
+                raise ValueError(f"Mask shape {combined_ras.shape} != image shape {image_shape_zyx}")
+            return combined_ras
+        return np.zeros(image_shape_zyx, dtype=out_dtype)
 
     raise FileNotFoundError(f"No label file or segmentations/ directory found for case {record.case_id}")
 
