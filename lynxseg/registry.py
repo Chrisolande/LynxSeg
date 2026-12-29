@@ -10,18 +10,19 @@ import torch
 import torch.nn as nn
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from fennecseg.lynxseg import LYNXSEG_PRESETS, LynxSeg3D
-from fennecseg.model import (
+from lynxseg.models import (
     DEFAULT_BLOCKS_PER_STAGE,
     DEFAULT_CHANNELS,
     DEFAULT_STRIDES,
+    LYNXSEG_PRESETS,
+    LynxSeg3D,
     ResidualEncoderUNet3D,
 )
 
 CONFIG_FILENAME = "model.json"
 MODEL_FILENAME = "model.safetensors"
-DEFAULT_CACHE_ENV = "FENNECSEG_CACHE_DIR"
-DEFAULT_HF_REPO_ID = "amine0110/fennecseg"
+DEFAULT_CACHE_ENV = "LYNXSEG_CACHE_DIR"
+DEFAULT_HF_REPO_ID = "ChrisOlande/lynxseg-ckpts"
 
 DEFAULT_MODEL_VERSIONS: dict[str, str] = {
     "abdomen14": "0.3.0",
@@ -53,7 +54,7 @@ def resolve_device(device: str | torch.device = "auto") -> torch.device:
 
 
 class ModelMetadata(BaseModel):
-    """Parsed contents of a FennecSeg package `model.json` manifest."""
+    """Parsed contents of a LynxSeg package `model.json` manifest."""
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
@@ -170,7 +171,7 @@ def get_cache_dir(cache_dir: str | Path | None = None) -> Path:
     if cache_dir is not None:
         return Path(cache_dir).expanduser().resolve()
     env_dir = os.environ.get(DEFAULT_CACHE_ENV)
-    return Path(env_dir).expanduser().resolve() if env_dir else (Path.home() / ".cache" / "fennecseg").resolve()
+    return Path(env_dir).expanduser().resolve() if env_dir else (Path.home() / ".cache" / "lynxseg").resolve()
 
 
 def is_valid_package_dir(path: Path) -> bool:
@@ -206,7 +207,7 @@ def download_from_hub(
     cache_root: Path,
     repo_id: str = DEFAULT_HF_REPO_ID,
 ) -> Path:
-    """Download a versioned FennecSeg package from Hugging Face Hub."""
+    """Download a versioned LynxSeg package from Hugging Face Hub."""
     from huggingface_hub import snapshot_download
 
     resolved_version = version or DEFAULT_MODEL_VERSIONS.get(task)
@@ -300,7 +301,7 @@ def load_package(
     channels_last_3d: bool = False,
     compile_model: bool = False,
 ) -> LoadedModel:
-    """Load a FennecSeg model package (weights + metadata) ready for inference."""
+    """Load a LynxSeg model package (weights + metadata) ready for inference."""
     from safetensors.torch import load_file
 
     package_dir = resolve_package_dir(spec, cache_dir=cache_dir, repo_id=repo_id, local_files_only=local_files_only)

@@ -1,4 +1,4 @@
-"""FennecSeg: Compact 3D CT segmentation models and GPU-resident inference."""
+"""LynxSeg: Compact 3D CT segmentation models and GPU-resident streaming inference."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from fennecseg.inference import (
+from lynxseg.inference import (
     InferenceConfig,
     apply_presence_lut_gating,
     compile_for_streaming,
@@ -17,8 +17,8 @@ from fennecseg.inference import (
     streaming_feature_ring_inference,
     supports_feature_ring_streaming,
 )
-from fennecseg.io_utils import VolumeData, VolumeGeometry, read_volume, save_segmentation
-from fennecseg.losses import (
+from lynxseg.io_utils import VolumeData, VolumeGeometry, read_volume, save_segmentation
+from lynxseg.losses import (
     DEFAULT_DS_WEIGHTS,
     DEFAULT_TUBULAR_CLASSES_BY_TASK,
     AsymmetricUnifiedFocalLoss,
@@ -28,27 +28,25 @@ from fennecseg.losses import (
     PresentClassSoftDiceLoss,
     SoftClDice3DLoss,
 )
-from fennecseg.lynxseg import (
+from lynxseg.models import (
+    DEFAULT_BLOCKS_PER_STAGE,
+    DEFAULT_CHANNELS,
+    DEFAULT_STRIDES,
     GRN3D,
     LYNXSEG_PRESETS,
+    BasicResidualBlock3D,
+    DecoderStage3D,
     FastResBlock3D,
     FastUpBlock3D,
     LynxSeg3D,
     LynxSegOutputs,
-    build_lynxseg,
-    upkern_load_state_dict,
-)
-from fennecseg.model import (
-    DEFAULT_BLOCKS_PER_STAGE,
-    DEFAULT_CHANNELS,
-    DEFAULT_STRIDES,
-    BasicResidualBlock3D,
-    DecoderStage3D,
     ResidualEncoderUNet3D,
+    build_lynxseg,
     count_parameters,
     load_warm_start_weights,
+    upkern_load_state_dict,
 )
-from fennecseg.postprocess import (
+from lynxseg.postprocess import (
     DEFAULT_MIN_VOLUME_MM3_BY_TASK,
     compute_min_voxels,
     filter_small_components,
@@ -56,7 +54,7 @@ from fennecseg.postprocess import (
     keep_largest_component,
     postprocess_prediction,
 )
-from fennecseg.registry import (
+from lynxseg.registry import (
     CONFIG_FILENAME,
     DEFAULT_HF_REPO_ID,
     DEFAULT_MODEL_VERSIONS,
@@ -82,7 +80,7 @@ def load(
     repo_id: str = DEFAULT_HF_REPO_ID,
     local_files_only: bool = False,
 ) -> LoadedModel:
-    """Load a FennecSeg model package from a local path, cache, or Hugging Face Hub."""
+    """Load a LynxSeg model package from a local path, cache, or Hugging Face Hub."""
     return load_package(
         spec=spec,
         device=device,

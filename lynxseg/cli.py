@@ -9,7 +9,7 @@ from typing import Annotated
 
 import typer
 
-from fennecseg import (
+from lynxseg import (
     DEFAULT_HF_REPO_ID,
     DEFAULT_MODEL_VERSIONS,
     InferenceConfig,
@@ -19,18 +19,18 @@ from fennecseg import (
     predict,
     resolve_package_dir,
 )
-from fennecseg.registry import normalize_window_size
+from lynxseg.registry import normalize_window_size
 
 app = typer.Typer(
-    name="fennecseg",
-    help="FennecSeg: Compact GPU-resident 3D CT segmentation models (abdomen14, spine26, thorax7).",
+    name="lynxseg",
+    help="LynxSeg: Compact GPU-resident 3D CT segmentation models (abdomen14, spine26, thorax7).",
     no_args_is_help=True,
 )
 
 
 def version_callback(value: bool) -> None:
     if value:
-        print(f"fennecseg {__version__}")
+        print(f"lynxseg {__version__}")
         raise typer.Exit()
 
 
@@ -95,9 +95,9 @@ def run_predict(
     )
     elapsed = time.perf_counter() - t_start
     if not quiet:
-        print(f"[fennecseg] {loaded.metadata.task}@{loaded.metadata.version} on {loaded.device} finished in {elapsed:.2f}s")
+        print(f"[lynxseg] {loaded.metadata.task}@{loaded.metadata.version} on {loaded.device} finished in {elapsed:.2f}s")
         for path in written_paths:
-            print(f"[fennecseg] wrote {path}")
+            print(f"[lynxseg] wrote {path}")
 
 
 @app.command("info")
@@ -108,7 +108,7 @@ def run_info(
     local_files_only: Annotated[bool, typer.Option("--local-files-only", help="Disallow Hub downloads.")] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Print raw model.json metadata as JSON.")] = False,
 ) -> None:
-    """Inspect metadata and label map of a FennecSeg model package."""
+    """Inspect metadata and label map of a LynxSeg model package."""
     pkg_dir = resolve_package_dir(model, cache_dir=cache_dir, repo_id=repo_id, local_files_only=local_files_only)
     metadata = load_metadata(pkg_dir)
     if as_json:
@@ -144,7 +144,7 @@ def run_info(
 def run_list_models(
     as_json: Annotated[bool, typer.Option("--json", help="Output as JSON.")] = False,
 ) -> None:
-    """List known default FennecSeg model tasks and versions."""
+    """List known default LynxSeg model tasks and versions."""
     if as_json:
         print(json.dumps(DEFAULT_MODEL_VERSIONS, indent=2))
         return

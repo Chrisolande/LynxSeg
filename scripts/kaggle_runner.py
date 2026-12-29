@@ -251,9 +251,9 @@ def push_via_exec(local_path: str, remote_path: str | None = None) -> None:
     print(f"[PUSH SUCCESS] {remote} written via websocket ({len(b64)} b64 chars)")
 
 
-def push_repo_tarball(remote_dir: str = "/kaggle/working/FennecSeg") -> None:
+def push_repo_tarball(remote_dir: str = "/kaggle/working/LynxSeg") -> None:
     """Package clean repository files into an in-memory tar.gz and unpack on Kaggle."""
-    include_paths = ("fennecseg", "training", "scripts", "configs", "pyproject.toml", "requirements.txt", "README.md")
+    include_paths = ("lynxseg", "training", "scripts", "configs", "pyproject.toml", "requirements.txt", "README.md")
     skip_names = {"__pycache__", ".kaggle_proxy_url", "url.txt", ".DS_Store"}
 
     buf = io.BytesIO()
@@ -275,7 +275,7 @@ def push_repo_tarball(remote_dir: str = "/kaggle/working/FennecSeg") -> None:
                     file_count += 1
 
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    remote_tar = f"{remote_dir.rstrip('/')}/.fennecseg_sync.tar.gz"
+    remote_tar = f"{remote_dir.rstrip('/')}/.lynxseg_sync.tar.gz"
     execute_code(f"import os\nos.makedirs({remote_dir!r}, exist_ok=True)\nopen({remote_tar!r}, 'wb').close()", print_stream=False)
     for idx in range(0, len(b64), 1_500_000):
         chunk = b64[idx : idx + 1_500_000]
@@ -379,7 +379,7 @@ def cmd_push(local: str, remote: Annotated[str | None, typer.Argument()] = None)
 
 @app.command("push-repo")
 def cmd_push_repo(
-    remote_dir: Annotated[str, typer.Option("--remote-dir", help="Target directory on Kaggle.")] = "/kaggle/working/FennecSeg",
+    remote_dir: Annotated[str, typer.Option("--remote-dir", help="Target directory on Kaggle.")] = "/kaggle/working/LynxSeg",
 ) -> None:
     push_repo_tarball(remote_dir=remote_dir)
 

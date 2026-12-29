@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
-from fennecseg.registry import ModelMetadata
+from lynxseg.registry import ModelMetadata
 
 DEFAULT_HU_THRESHOLD: float = -500.0
 DEFAULT_BODY_MARGIN: int = 8

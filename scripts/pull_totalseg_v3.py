@@ -27,7 +27,7 @@ try:
 except ImportError:
     FAST_GZIP = None
 
-from fennecseg.io_utils import reorient_to_ras
+from lynxseg.io_utils import reorient_to_ras
 from training.dataset import (
     DEFAULT_MAX_COORDS_PER_CLASS,
     DEFAULT_SPLIT_SEED,
@@ -45,13 +45,13 @@ ZENODO_RECORD_ID = "22688904"
 ZENODO_API_URL = f"https://zenodo.org/api/records/{ZENODO_RECORD_ID}"
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "configs" / "tasks.yaml"
 
-app = typer.Typer(help="Pull and prepare TotalSegmentator v3.0.0 for FennecSeg training.")
+app = typer.Typer(help="Pull and prepare TotalSegmentator v3.0.0 for LynxSeg training.")
 
 
 def fetch_zenodo_metadata(record_id: str = ZENODO_RECORD_ID, retries: int = 5) -> dict[str, Any]:
     """Query Zenodo REST API for TotalSegmentator v3.0.0 archive size and mirror URLs."""
     url = f"https://zenodo.org/api/records/{record_id}"
-    req = urllib.request.Request(url, headers={"User-Agent": "FennecSeg-DataPull/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "LynxSeg-DataPull/1.0"})
     data = None
     for attempt in range(1, retries + 1):
         try:

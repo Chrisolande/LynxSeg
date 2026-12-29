@@ -1,4 +1,4 @@
-# FennecSeg task definitions for TotalSegmentator v3.0.0 CT segmentation.
+# LynxSeg task definitions for TotalSegmentator v3.0.0 CT segmentation.
 # Defines label maps, TotalSegmentator ID mappings, sampling weights,
 # inference/post-processing defaults, and published target benchmarks.
 

@@ -8,24 +8,24 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from fennecseg.inference.feature_ring import (
+from lynxseg.inference.feature_ring import (
     streaming_feature_ring_inference,
     supports_feature_ring_streaming,
 )
-from fennecseg.inference.preprocess import (
+from lynxseg.inference.preprocess import (
     InferenceConfig,
     compute_body_bbox,
     compute_resampled_shape,
     needs_resampling,
     normalize_hu,
 )
-from fennecseg.inference.resample import (
+from lynxseg.inference.resample import (
     argmax_cropped_logits,
     resample_logits_slabwise_to_argmax,
 )
-from fennecseg.inference.sliding_window import sliding_window_inference
-from fennecseg.io_utils import VolumeData
-from fennecseg.registry import LoadedModel
+from lynxseg.inference.sliding_window import sliding_window_inference
+from lynxseg.io_utils import VolumeData
+from lynxseg.registry import LoadedModel
 
 
 def predict_array(

@@ -1,15 +1,22 @@
-"""Model architectures and weight utilities for LynxSeg and FennecSeg."""
+"""Model architectures and weight utilities for LynxSeg."""
 
 from __future__ import annotations
 
-from fennecseg.models.blocks import (
+from lynxseg.models.blocks import (
     GRN3D,
     BasicResidualBlock3D,
     DecoderStage3D,
     FastResBlock3D,
     FastUpBlock3D,
 )
-from fennecseg.models.fennecseg_unet import (
+from lynxseg.models.lynxseg import (
+    LYNXSEG_PRESETS,
+    LynxSeg3D,
+    LynxSegOutputs,
+    build_lynxseg,
+    upkern_load_state_dict,
+)
+from lynxseg.models.resenc_unet import (
     DEFAULT_BLOCKS_PER_STAGE,
     DEFAULT_CHANNELS,
     DEFAULT_STRIDES,
@@ -17,13 +24,6 @@ from fennecseg.models.fennecseg_unet import (
     count_parameters,
     load_checkpoint_state,
     load_warm_start_weights,
-)
-from fennecseg.models.lynxseg import (
-    LYNXSEG_PRESETS,
-    LynxSeg3D,
-    LynxSegOutputs,
-    build_lynxseg,
-    upkern_load_state_dict,
 )
 
 __all__ = [

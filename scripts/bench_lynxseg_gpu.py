@@ -9,11 +9,10 @@ import time
 import numpy as np
 import torch
 
-from fennecseg.inference import InferenceConfig, predict_array
-from fennecseg.losses import DEFAULT_TUBULAR_CLASSES_BY_TASK, DiceCELoss, LynxSegCompositeLoss
-from fennecseg.lynxseg import LynxSeg3D, build_lynxseg
-from fennecseg.model import ResidualEncoderUNet3D, count_parameters
-from fennecseg.registry import LoadedModel, ModelMetadata
+from lynxseg.inference import InferenceConfig, predict_array
+from lynxseg.losses import DEFAULT_TUBULAR_CLASSES_BY_TASK, DiceCELoss, LynxSegCompositeLoss
+from lynxseg.models import LynxSeg3D, ResidualEncoderUNet3D, build_lynxseg, count_parameters
+from lynxseg.registry import LoadedModel, ModelMetadata
 from training.scheduler import build_adamw_optimizer, build_optimizer
 
 
@@ -160,7 +159,7 @@ def main() -> None:
     print("\n--- TRAINING STEP BENCHMARK (Single T4, NCDHW; multiply patch/s x2 for T4x2 DDP) ---", flush=True)
     tub = DEFAULT_TUBULAR_CLASSES_BY_TASK["abdomen14"]
     bench_train_step(
-        "FennecSeg ResEnc 128^3 bs=2 (NCDHW)",
+        "Baseline ResEnc 128^3 bs=2 (NCDHW)",
         ResidualEncoderUNet3D(num_classes=15),
         DiceCELoss(present_only=True),
         patch_size=128,
@@ -233,7 +232,7 @@ def main() -> None:
     print("\n--- INFERENCE BENCHMARK (300x256x256 @ 1.5mm, window=160^3, step=0.8) ---", flush=True)
     vol_shape = (300, 256, 256)
     bench_inference(
-        "FennecSeg ResEnc (15 cl) canonical logits",
+        "Baseline ResEnc (15 cl) canonical logits",
         ResidualEncoderUNet3D(num_classes=15),
         num_classes=15,
         vol_shape=vol_shape,
@@ -242,7 +241,7 @@ def main() -> None:
         channels_last_3d=False,
     )
     bench_inference(
-        "FennecSeg ResEnc (27 cl) canonical logits",
+        "Baseline ResEnc (27 cl) canonical logits",
         ResidualEncoderUNet3D(num_classes=27),
         num_classes=27,
         vol_shape=vol_shape,

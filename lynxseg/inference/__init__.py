@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from fennecseg.inference.feature_ring import (
+from lynxseg.inference.feature_ring import (
     apply_presence_lut_gating,
     compile_for_streaming,
     streaming_feature_ring_inference,
     supports_feature_ring_streaming,
 )
-from fennecseg.inference.pipeline import predict_array, predict_volume
-from fennecseg.inference.preprocess import (
+from lynxseg.inference.pipeline import predict_array, predict_volume
+from lynxseg.inference.preprocess import (
     DEFAULT_BODY_MARGIN,
     DEFAULT_HU_THRESHOLD,
     DEFAULT_RESAMPLE_TOL,
@@ -23,13 +23,13 @@ from fennecseg.inference.preprocess import (
     needs_resampling,
     normalize_hu,
 )
-from fennecseg.inference.resample import (
+from lynxseg.inference.resample import (
     argmax_cropped_logits,
     assemble_full_logits_slice,
     compute_adaptive_slab_thickness,
     resample_logits_slabwise_to_argmax,
 )
-from fennecseg.inference.sliding_window import (
+from lynxseg.inference.sliding_window import (
     GAUSSIAN_WEIGHT_CACHE,
     compute_tile_starts,
     get_gaussian_weight_map,

@@ -21,14 +21,19 @@ from accelerate.utils import broadcast_object_list, set_seed
 from torch import nn
 from torch.utils.data import DataLoader
 
-from fennecseg.augment import AugmentConfig, GPUAugmentation3D
-from fennecseg.losses import (
+from lynxseg.augment import AugmentConfig, GPUAugmentation3D
+from lynxseg.losses import (
     DEFAULT_TUBULAR_CLASSES_BY_TASK,
     DiceCELoss,
     LynxSegCompositeLoss,
 )
-from fennecseg.lynxseg import LynxSeg3D, build_lynxseg
-from fennecseg.model import ResidualEncoderUNet3D, count_parameters, load_warm_start_weights
+from lynxseg.models import (
+    LynxSeg3D,
+    ResidualEncoderUNet3D,
+    build_lynxseg,
+    count_parameters,
+    load_warm_start_weights,
+)
 from training.dataset import (
     DEFAULT_FG_PROB,
     DEFAULT_PATCH_SIZE,
@@ -62,7 +67,7 @@ DEFAULT_TASKS_YAML = Path(__file__).resolve().parent.parent / "configs" / "tasks
 
 @dataclass
 class TrainConfig:
-    """Configuration for a single FennecSeg wall-clock training run."""
+    """Configuration for a single LynxSeg wall-clock training run."""
 
     data_root: str
     output_dir: str = "runs/abdomen14"
@@ -154,7 +159,7 @@ def build_training_model(model_arch: str, num_classes: int) -> nn.Module:
     key = model_arch.strip().lower()
     if key.startswith("lynxseg"):
         return build_lynxseg(preset=key, num_classes=num_classes, deep_supervision=True)
-    if key in {"resenc", "resenc_unet", "fennecseg"}:
+    if key in {"resenc", "resenc_unet"}:
         return ResidualEncoderUNet3D(num_classes=num_classes)
     raise ValueError(
         f"Unsupported model_arch {model_arch!r}. Choose 'resenc_unet', 'lynxseg_base_d', 'lynxseg_base', or 'lynxseg_nano'."
@@ -525,7 +530,7 @@ def train_one_step(
 
 
 def run_training(config: TrainConfig) -> dict[str, Any]:
-    """Run the full wall-clock training loop for a FennecSeg task (single GPU or DDP)."""
+    """Run the full wall-clock training loop for a LynxSeg task (single GPU or DDP)."""
     budget_seconds = config.effective_budget_seconds()
     if not config.data_root:
         raise ValueError("data_root must be provided to run training")
@@ -1017,7 +1022,7 @@ def run_training(config: TrainConfig) -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point for training a FennecSeg model via tyro."""
+    """CLI entry point for training a LynxSeg model via tyro."""
     run_training(tyro.cli(TrainConfig, args=list(argv) if argv is not None else None))
     return 0
 

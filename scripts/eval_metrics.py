@@ -13,7 +13,7 @@ from monai.metrics.utils import get_mask_edges, get_surface_distance
 from rich.console import Console
 from rich.table import Table
 
-from fennecseg.io_utils import read_volume, remap_labels, strip_known_suffix
+from lynxseg.io_utils import read_volume, remap_labels, strip_known_suffix
 from training.dataset import (
     DEFAULT_SPLIT_SEED,
     DEFAULT_VAL_HOLDOUT,
@@ -301,7 +301,7 @@ def cli(
     wandb_project: Annotated[str | None, typer.Option("--wandb-project", help="Optional W&B project to log eval tables.")] = None,
     wandb_run_name: Annotated[str | None, typer.Option("--wandb-run-name")] = None,
 ) -> None:
-    """Evaluate 3D Dice and NSD for FennecSeg predictions."""
+    """Evaluate 3D Dice and NSD for LynxSeg predictions."""
     task_spec = load_task_spec(config, task)
     summary = evaluate_directory(
         pred_dir, data_root, task_spec, split, tolerances, val_holdout, split_seed, min_gt_scans, use_ts_labels, max_scans

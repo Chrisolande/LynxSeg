@@ -16,7 +16,7 @@ import tyro
 from rich.console import Console
 from rich.table import Table
 
-from fennecseg import (
+from lynxseg import (
     DEFAULT_HF_REPO_ID,
     InferenceConfig,
     LoadedModel,
@@ -26,8 +26,8 @@ from fennecseg import (
     read_volume,
     save_segmentation,
 )
-from fennecseg.postprocess import filter_small_components, keep_largest_component
-from fennecseg.registry import normalize_window_size
+from lynxseg.postprocess import filter_small_components, keep_largest_component
+from lynxseg.registry import normalize_window_size
 from scripts.eval_metrics import (
     DEFAULT_TASKS_YAML,
     DEFAULT_TOLERANCES_MM,
@@ -127,7 +127,7 @@ def run_benchmark(
     cfg = config or InferenceConfig.from_metadata(loaded_model.metadata)
     min_vol = float(loaded_model.metadata.min_volume_mm3 if min_volume_mm3 is None else min_volume_mm3)
     device = loaded_model.device
-    temp_ctx = tempfile.TemporaryDirectory(prefix="fennecseg_bench_") if output_dir is None else None
+    temp_ctx = tempfile.TemporaryDirectory(prefix="lynxseg_bench_") if output_dir is None else None
     out_root = Path(temp_ctx.name) if temp_ctx is not None else Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 

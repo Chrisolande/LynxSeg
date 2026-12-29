@@ -1,4 +1,4 @@
-"""Wall-clock polynomial learning rate scheduler and optimizer utilities for FennecSeg."""
+"""Wall-clock learning rate schedulers, EMA, and optimizer utilities for LynxSeg."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def build_optimizer(
     nesterov: bool = True,
     weight_decay: float = DEFAULT_WEIGHT_DECAY,
 ) -> torch.optim.SGD:
-    """Construct the FennecSeg SGD optimizer matching the paper recipe (fused CUDA when available)."""
+    """Construct the SGD optimizer (fused CUDA when available)."""
     params = list(model.parameters())
     use_fused = bool(params) and all(p.is_cuda for p in params)
     kwargs: dict[str, Any] = {
@@ -82,12 +82,14 @@ class WallClockPolyScheduler(LRScheduler):
         self.last_progress = 0.0
         self.pending_now: float | None = None
         self.ready = False
+        self.last_lr: list[float] = []
 
         if initial_lr is not None:
             for group in optimizer.param_groups:
                 group["lr"] = float(initial_lr)
 
         super().__init__(optimizer)
+        self.last_lr = [float(g["lr"]) for g in optimizer.param_groups]
         self.ready = True
 
     def start(self, now: float | None = None) -> float:
@@ -114,6 +116,9 @@ class WallClockPolyScheduler(LRScheduler):
         self.last_progress = prog
         return [compute_poly_lr(prog, base_lr, self.power, self.min_lr) for base_lr in self.base_lrs]
 
+    def get_last_lr(self) -> list[float]:
+        return list(self.last_lr)
+
     def step(self, now: float | None = None) -> list[float]:
         if not self.ready:
             return super().step() or list(self.base_lrs)
@@ -123,7 +128,7 @@ class WallClockPolyScheduler(LRScheduler):
         for group, lr in zip(self.optimizer.param_groups, new_lrs):
             group["lr"] = lr
         self.last_epoch += 1
-        self._last_lr = list(new_lrs)
+        self.last_lr = list(new_lrs)
         return new_lrs
 
     def state_dict(self) -> dict[str, Any]:
@@ -217,12 +222,14 @@ class WallClockWarmupCosineScheduler(LRScheduler):
         self.step_count = 0
         self.pending_now: float | None = None
         self.ready = False
+        self.last_lr: list[float] = []
 
         if initial_lr is not None:
             for group in optimizer.param_groups:
                 group["lr"] = float(initial_lr)
 
         super().__init__(optimizer)
+        self.last_lr = [float(g["lr"]) for g in optimizer.param_groups]
         self.ready = True
 
     def start(self, now: float | None = None) -> float:
@@ -252,6 +259,9 @@ class WallClockWarmupCosineScheduler(LRScheduler):
             for base_lr in self.base_lrs
         ]
 
+    def get_last_lr(self) -> list[float]:
+        return list(self.last_lr)
+
     def step(self, now: float | None = None) -> list[float]:
         if not self.ready:
             return super().step() or list(self.base_lrs)
@@ -262,7 +272,7 @@ class WallClockWarmupCosineScheduler(LRScheduler):
             group["lr"] = lr
         self.step_count += 1
         self.last_epoch += 1
-        self._last_lr = list(new_lrs)
+        self.last_lr = list(new_lrs)
         return new_lrs
 
     def state_dict(self) -> dict[str, Any]:

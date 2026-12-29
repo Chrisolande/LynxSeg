@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from fennecseg.inference.preprocess import DEFAULT_SLAB_THICKNESS, MAX_SLAB_BYTES
+from lynxseg.inference.preprocess import DEFAULT_SLAB_THICKNESS, MAX_SLAB_BYTES
 
 
 def compute_adaptive_slab_thickness(

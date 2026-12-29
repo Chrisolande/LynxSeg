@@ -15,7 +15,7 @@ from scripts.pull_totalseg_v3 import ZENODO_RECORD_ID, cmd_pull, pack_task_to_np
 from training.dataset import compute_intensity_stats, discover_totalseg_cases, load_task_spec
 from training.train import DEFAULT_TASKS_YAML, load_kaggle_secrets_if_available
 
-app = typer.Typer(help="Run end-to-end TotalSegmentator v3 pull + FennecSeg DDP training on Kaggle.")
+app = typer.Typer(help="Run end-to-end TotalSegmentator v3 pull + LynxSeg DDP training on Kaggle.")
 
 
 def try_download_hf_resume(hub_repo: str, task: str, output_dir: Path) -> Path | None:
@@ -46,7 +46,7 @@ def try_download_hf_resume(hub_repo: str, task: str, output_dir: Path) -> Path |
 
 @app.command("run")
 def cmd_run(
-    task: Annotated[str, typer.Option("--task", help="FennecSeg task name (abdomen14, spine26, thorax7).")] = "abdomen14",
+    task: Annotated[str, typer.Option("--task", help="LynxSeg task name (abdomen14, spine26, thorax7).")] = "abdomen14",
     dest_root: Annotated[Path, typer.Option("--dest-root", help="Root dir in /tmp for TotalSegmentator v3.")] = Path("/tmp/totalseg_v3"),
     output_dir: Annotated[Path, typer.Option("--output-dir", help="Checkpoint and log output directory.")] = Path("/kaggle/working/runs/abdomen14"),
     budget_hours: Annotated[float, typer.Option("--budget-hours", help="Total poly-LR wall-clock budget in hours.")] = 4.5,
@@ -60,8 +60,8 @@ def cmd_run(
     eval_interval_steps: Annotated[int, typer.Option("--eval-interval-steps", help="Steps between validation runs.")] = 250,
     val_steps: Annotated[int, typer.Option("--val-steps", help="Validation batches per evaluation.")] = 10,
     save_interval_minutes: Annotated[float, typer.Option("--save-interval-minutes", help="Minutes between HF checkpoint syncs.")] = 20.0,
-    hub_checkpoint_repo: Annotated[str, typer.Option("--hub-checkpoint-repo", help="Private HF Hub repo for checkpoints.")] = "ChrisOlande/fennecseg-ckpts",
-    wandb_project: Annotated[str, typer.Option("--wandb-project", help="W&B project name.")] = "fennecseg",
+    hub_checkpoint_repo: Annotated[str, typer.Option("--hub-checkpoint-repo", help="Private HF Hub repo for checkpoints.")] = "ChrisOlande/lynxseg-ckpts",
+    wandb_project: Annotated[str, typer.Option("--wandb-project", help="W&B project name.")] = "lynxseg",
     wandb_entity: Annotated[str | None, typer.Option("--wandb-entity", help="W&B entity (None = API key default entity).")] = None,
     wandb_run_name: Annotated[str | None, typer.Option("--wandb-run-name", help="Optional W&B run name.")] = None,
     num_processes: Annotated[int, typer.Option("--num-processes", help="Number of GPUs for Accelerate DDP.")] = 2,

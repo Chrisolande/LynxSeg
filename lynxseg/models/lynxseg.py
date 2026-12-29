@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from fennecseg.models.blocks import FastResBlock3D, FastUpBlock3D
+from lynxseg.models.blocks import FastResBlock3D, FastUpBlock3D
 
 
 @dataclass(frozen=True)

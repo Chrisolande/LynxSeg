@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from fennecseg.inference.sliding_window import compute_tile_starts, get_gaussian_weight_map
+from lynxseg.inference.sliding_window import compute_tile_starts, get_gaussian_weight_map
 
 
 def supports_feature_ring_streaming(model: nn.Module) -> bool:

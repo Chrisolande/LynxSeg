@@ -8,9 +8,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from fennecseg.losses.cldice import SoftClDice3DLoss
-from fennecseg.losses.distill import CWDLoss3D
-from fennecseg.losses.focal import AsymmetricUnifiedFocalLoss
+from lynxseg.losses.cldice import SoftClDice3DLoss
+from lynxseg.losses.distill import CWDLoss3D
+from lynxseg.losses.focal import AsymmetricUnifiedFocalLoss
 
 DEFAULT_DS_WEIGHTS: tuple[float, ...] = (1.0, 0.5, 0.25, 0.125)
 

@@ -1,4 +1,4 @@
-"""FennecSeg training pipeline package."""
+"""LynxSeg training pipeline package."""
 
 from __future__ import annotations
 

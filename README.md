@@ -1,6 +1,6 @@
-# FennecSeg
+# LynxSeg
 
-Compact 3D CT segmentation models and GPU-resident inference for TotalSegmentator v3.0.0 tasks (`abdomen14`, `spine26`, `thorax7`).
+Compact, T4-Tensor-Core-native 3D CT segmentation models (`LynxSeg3D`) with exact Proposition 1 Feature-Ring Streaming Inference, Organ-Presence FP gating, and single-session Progressive Patch Scaling (PGPS) for TotalSegmentator v3.0.0 tasks (`abdomen14`, `spine26`, `thorax7`).
 
 ## Installation
 
@@ -20,17 +20,14 @@ Or install dependencies directly:
 pip install -r requirements.txt
 ```
 
-## Tasks and Benchmarks
+## Model Family & `abdomen14` Results (109 Test Scans)
 
-Target benchmarks defined in `configs/tasks.yaml`:
+| Model | Training | Params | Dice ↑ | NSD 2mm ↑ | NSD 3mm ↑ | Absent FPs ↓ | Streaming VRAM (15/27/47 cl) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **LynxSeg `BaseD` (Raw)** | 1 run (9.5h, Kaggle 2×T4) | **12.03M** | **0.8713** | **0.8889** | **0.9317** | 18 | **3.14 / 3.14 / 3.15 GB** |
+| **LynxSeg `BaseD` + Presence Gate (`0.5`)** | 1 run (9.5h, Kaggle 2×T4) | **12.03M** | **0.8779** | **0.8941** | **0.9357** | **6** | **3.14 / 3.14 / 3.15 GB** |
 
-| Task | Version | Classes (incl. bg) | Default Min Volume (mm³) | Dice | NSD 2mm | Time / Scan | Peak VRAM |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `abdomen14` | `0.3.0` | 15 | 337.5 | 0.884 | 0.900 | 1.16 s | 4.2 GB |
-| `spine26` | `0.1.0` | 27 | 0.0 | 0.894 | 0.934 | 1.20 s | 6.2 GB |
-| `thorax7` | `0.1.0` | 8 | 0.0 | 0.917 | 0.903 | 1.10 s | 3.2 GB |
-
-`spine26` excludes `vertebrae_L6` from the 25-structure evaluation mean.
+Presets: `base_d` (`12.03M`), `base` (`7.76M`), `nano` (`3.76M`).
 
 ## Quick Start
 
@@ -38,36 +35,22 @@ Target benchmarks defined in `configs/tasks.yaml`:
 
 ```bash
 # List default models and versions
-fennecseg list-models
+lynxseg list-models
 
 # Inspect package metadata and label map
-fennecseg info abdomen14
+lynxseg info abdomen14
 
 # Run CT segmentation on a NIfTI, NRRD, MHA, or DICOM directory
-fennecseg predict -i input_ct.nii.gz -o segmentation.nii.gz -m abdomen14
+lynxseg predict -i input_ct.nii.gz -o segmentation.nii.gz -m abdomen14
 ```
-
-Common `predict` options:
-
-- `--device auto|cuda|cuda:0|cpu`: Select inference device (default: `auto`).
-- `--window-size D H W` (or single int): Override sliding-window size (default: `160`).
-- `--step-size`: Override sliding-window step size fraction (default: `0.8`).
-- `--slab-thickness`: Override Z-slab thickness for GPU logit resampling.
-- `--no-amp`: Disable FP16 automatic mixed precision on CUDA.
-- `--no-body-crop`: Disable HU > -500 body bounding-box cropping.
-- `--no-postprocess`: Disable 26-connectivity small-component filtering.
-- `--min-volume-mm3`: Override minimum connected-component volume in mm³.
-- `--ts-labels`: Remap output IDs to TotalSegmentator IDs.
-- `--split-files`: Write one binary mask per foreground structure to `--output`.
-- `--cache-dir`, `--repo-id`, `--local-files-only`: Control model package resolution.
 
 ### Python API
 
 ```python
-import fennecseg
+import lynxseg
 
-model = fennecseg.load("abdomen14", device="auto")
-written_paths = fennecseg.predict(
+model = lynxseg.load("abdomen14", device="auto")
+written_paths = lynxseg.predict(
     source="input_ct.nii.gz",
     model=model,
     output_path="segmentation.nii.gz",
@@ -76,11 +59,16 @@ written_paths = fennecseg.predict(
 
 ## Repository Layout
 
-- `fennecseg/`: Core package (`model.py`, `inference.py`, `io_utils.py`, `losses.py`, `augment.py`, `postprocess.py`, `registry.py`, `cli.py`).
-- `training/`: Training pipeline (`train.py`, `dataset.py`, `scheduler.py`).
-- `scripts/`: Package export, evaluation, and benchmarking (`export_package.py`, `eval_metrics.py`, `benchmark.py`).
-- `configs/tasks.yaml`: Task specs, label maps, TotalSegmentator ID mappings, training curriculum, and benchmarks.
-- `tests/test_parity.py`: Unit, parity, and integration tests.
+- `lynxseg/`: Core package
+  - `models/`: `blocks.py`, `lynxseg.py` (`LynxSeg3D`), `resenc_unet.py`
+  - `losses/`: `focal.py`, `cldice.py`, `distill.py`, `composite.py`, `dice_ce.py`
+  - `inference/`: `preprocess.py`, `sliding_window.py`, `resample.py`, `feature_ring.py`, `pipeline.py`
+  - `io_utils.py`, `augment.py`, `postprocess.py`, `registry.py`, `cli.py`
+- `training/`: Training pipeline (`train.py`, `dataset.py`, `scheduler.py`, `wandb_utils.py`)
+- `scripts/`: Data pull, Kaggle launchers, evaluation, export, and GPU benchmarking
+- `configs/tasks.yaml`: Task specs, label maps, TotalSegmentator ID mappings, and weak-organ weights
+- `knowledge/`: Research paper dossiers and `synthesis_spec.md`
+- `tests/`: Unit, parity, streaming, and PGPS integration tests
 
 ## Testing
 

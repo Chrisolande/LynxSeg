@@ -8,26 +8,26 @@ import numpy as np
 import pytest
 import torch
 
-from fennecseg.augment import AugmentConfig, GPUAugmentation3D
-from fennecseg.inference import (
+from lynxseg.augment import AugmentConfig, GPUAugmentation3D
+from lynxseg.inference import (
     InferenceConfig,
     predict_array,
     supports_feature_ring_streaming,
 )
-from fennecseg.losses import (
+from lynxseg.losses import (
     AsymmetricUnifiedFocalLoss,
     CWDLoss3D,
     LynxSegCompositeLoss,
     SoftClDice3DLoss,
 )
-from fennecseg.lynxseg import (
+from lynxseg.models import (
     LYNXSEG_PRESETS,
     LynxSeg3D,
     build_lynxseg,
+    count_parameters,
     upkern_load_state_dict,
 )
-from fennecseg.model import count_parameters
-from fennecseg.registry import LoadedModel, ModelMetadata, load_package
+from lynxseg.registry import LoadedModel, ModelMetadata, load_package
 from scripts.export_package import export_package
 from training.scheduler import (
     ModelEMA,
@@ -302,9 +302,9 @@ def test_lynxseg_training_pgps_and_export_roundtrip(tmp_path: Path) -> None:
 
 def test_modular_packages_lut_gating_and_wandb_utils() -> None:
     """Verify modular subpackage exports, LUT presence gating, and W&B overlay helpers."""
-    from fennecseg.inference import apply_presence_lut_gating, compile_for_streaming
-    from fennecseg.losses import LynxSegCompositeLoss as PkgLoss
-    from fennecseg.models import LynxSeg3D as PkgModel
+    from lynxseg.inference import apply_presence_lut_gating, compile_for_streaming
+    from lynxseg.losses import LynxSegCompositeLoss as PkgLoss
+    from lynxseg.models import LynxSeg3D as PkgModel
     from training.wandb_utils import (
         build_wandb_class_labels,
         build_wandb_segmentation_images,

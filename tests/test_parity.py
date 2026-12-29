@@ -1,4 +1,4 @@
-"""Comprehensive unit, parity, and integration tests for FennecSeg."""
+"""Comprehensive unit, parity, and integration tests for LynxSeg."""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fennecseg.augment import AugmentConfig, GPUAugmentation3D
-from fennecseg.cli import main as cli_main
-from fennecseg.inference import (
+from lynxseg.augment import AugmentConfig, GPUAugmentation3D
+from lynxseg.cli import main as cli_main
+from lynxseg.inference import (
     InferenceConfig,
     argmax_cropped_logits,
     assemble_full_logits_slice,
@@ -25,15 +25,15 @@ from fennecseg.inference import (
     resample_logits_slabwise_to_argmax,
     sliding_window_inference,
 )
-from fennecseg.io_utils import (
+from lynxseg.io_utils import (
     affine_lps_to_ras,
     affine_ras_to_lps,
     remap_labels,
     reorient_from_ras,
     reorient_to_ras,
 )
-from fennecseg.losses import DiceCELoss, PresentClassSoftDiceLoss
-from fennecseg.model import (
+from lynxseg.losses import DiceCELoss, PresentClassSoftDiceLoss
+from lynxseg.models import (
     DEFAULT_BLOCKS_PER_STAGE,
     DEFAULT_CHANNELS,
     DEFAULT_STRIDES,
@@ -41,14 +41,14 @@ from fennecseg.model import (
     count_parameters,
     load_warm_start_weights,
 )
-from fennecseg.postprocess import (
+from lynxseg.postprocess import (
     compute_min_voxels,
     filter_small_components,
     get_default_min_volume_mm3,
     keep_largest_component,
     postprocess_prediction,
 )
-from fennecseg.registry import (
+from lynxseg.registry import (
     CONFIG_FILENAME,
     MODEL_FILENAME,
     LoadedModel,
@@ -626,9 +626,9 @@ def test_dataset_task_spec_and_patch_sampler(tmp_path: Path) -> None:
 
 
 def test_cli_list_models_and_tables(capsys: pytest.CaptureFixture[str]) -> None:
-    from fennecseg.registry import DEFAULT_HF_REPO_ID
+    from lynxseg.registry import DEFAULT_HF_REPO_ID
 
-    assert DEFAULT_HF_REPO_ID == "amine0110/fennecseg"
+    assert DEFAULT_HF_REPO_ID == "ChrisOlande/lynxseg-ckpts"
     assert cli_main(["list-models", "--json"]) == 0
     captured = capsys.readouterr()
     data = json.loads(captured.out)

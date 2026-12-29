@@ -14,7 +14,7 @@ import torch
 from pydantic import BaseModel, Field, field_validator
 from torch.utils.data import DataLoader, Dataset
 
-from fennecseg.io_utils import read_volume
+from lynxseg.io_utils import read_volume
 
 DEFAULT_PATCH_SIZE: tuple[int, int, int] = (128, 128, 128)
 DEFAULT_FG_PROB: float = 0.5
@@ -36,7 +36,7 @@ def load_tasks_yaml(config_path: str | Path) -> dict[str, Any]:
 
 
 class TaskSpec(BaseModel):
-    """Parsed specification for a single FennecSeg task from configs/tasks.yaml."""
+    """Parsed specification for a single LynxSeg task from configs/tasks.yaml."""
 
     name: str
     version: str = "0.1.0"
@@ -514,7 +514,7 @@ def build_dataloader(
     persistent_workers: bool | None = None,
     prefetch_factor: int | None = 2,
 ) -> DataLoader:
-    """Create a PyTorch DataLoader configured for FennecSeg 3D patch training."""
+    """Create a PyTorch DataLoader configured for LynxSeg 3D patch training."""
     kwargs: dict[str, Any] = {
         "batch_size": batch_size,
         "shuffle": shuffle,

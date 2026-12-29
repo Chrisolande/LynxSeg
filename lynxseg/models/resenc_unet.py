@@ -1,4 +1,4 @@
-"""Compact 5-stage 3D Residual-Encoder U-Net for FennecSeg (~18.0M parameters)."""
+"""Compact 5-stage 3D Residual-Encoder U-Net baseline (~18.0M parameters)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from fennecseg.models.blocks import BasicResidualBlock3D, DecoderStage3D
+from lynxseg.models.blocks import BasicResidualBlock3D, DecoderStage3D
 
 DEFAULT_CHANNELS: tuple[int, ...] = (24, 48, 96, 192, 320)
 DEFAULT_BLOCKS_PER_STAGE: tuple[int, ...] = (1, 2, 2, 2, 2)

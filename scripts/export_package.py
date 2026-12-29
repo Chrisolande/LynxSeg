@@ -1,4 +1,4 @@
-"""Export a trained FennecSeg checkpoint to a standalone safetensors + model.json package."""
+"""Export a trained LynxSeg checkpoint to a standalone safetensors + model.json package."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from typing import Annotated, Any
 import torch
 import typer
 
-from fennecseg.model import count_parameters, load_checkpoint_state
-from fennecseg.registry import (
+from lynxseg.models import count_parameters, load_checkpoint_state
+from lynxseg.registry import (
     CONFIG_FILENAME,
     MODEL_FILENAME,
     ModelMetadata,
@@ -209,7 +209,7 @@ def cli(
     dtype: Annotated[str, typer.Option("--dtype")] = "float32",
     no_validate: Annotated[bool, typer.Option("--no-validate")] = False,
 ) -> None:
-    """Export a trained FennecSeg checkpoint to safetensors + model.json."""
+    """Export a trained LynxSeg checkpoint to safetensors + model.json."""
     result = export_package(
         checkpoint_path=checkpoint,
         output_dir=output_dir,

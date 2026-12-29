@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from fennecseg.inference.preprocess import GAUSSIAN_MIN_WEIGHT
+from lynxseg.inference.preprocess import GAUSSIAN_MIN_WEIGHT
 
 GAUSSIAN_WEIGHT_CACHE: dict[tuple[tuple[int, int, int], float, str, torch.dtype], torch.Tensor] = {}
 
