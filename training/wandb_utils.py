@@ -413,11 +413,11 @@ def log_test_eval_to_wandb(
                 wandb.Image(img_rgb, caption=cap) for cap, img_rgb in qualitative_images
             ]
 
-        wandb.log(log_payload)
+        run.log(log_payload)
         return True
     finally:
         if owns_run:
-            run.finish()
+            run.finish(exit_code=0)
 
 
 __all__ = [
