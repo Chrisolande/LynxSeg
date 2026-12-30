@@ -1,7 +1,5 @@
 """Per-structure 3D Dice and Normalised Surface Dice (NSD) evaluator backed by MONAI."""
 
-from __future__ import annotations
-
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -16,6 +14,7 @@ from rich.table import Table
 from lynxseg.io_utils import read_volume, remap_labels, strip_known_suffix
 from training.dataset import (
     DEFAULT_SPLIT_SEED,
+    DEFAULT_TASKS_YAML,
     DEFAULT_VAL_HOLDOUT,
     TaskSpec,
     discover_totalseg_cases,
@@ -23,7 +22,6 @@ from training.dataset import (
     load_task_spec,
 )
 
-DEFAULT_TASKS_YAML = Path(__file__).resolve().parent.parent / "configs" / "tasks.yaml"
 DEFAULT_TOLERANCES_MM: tuple[float, ...] = (2.0, 3.0)
 
 
@@ -291,7 +289,7 @@ def cli(
     task: Annotated[str, typer.Option("--task", help="Task name defined in configs/tasks.yaml.")] = "abdomen14",
     config: Annotated[Path, typer.Option("--config", help="Path to tasks.yaml.")] = DEFAULT_TASKS_YAML,
     split: Annotated[str, typer.Option("--split", help="Dataset split: train, val, or test.")] = "test",
-    tolerances: Annotated[list[float], typer.Option("--tolerances", help="NSD tolerances in mm.")] = list(DEFAULT_TOLERANCES_MM),
+    tolerances: Annotated[list[float] | None, typer.Option("--tolerances", help="NSD tolerances in mm.")] = None,
     val_holdout: Annotated[int, typer.Option("--val-holdout")] = DEFAULT_VAL_HOLDOUT,
     split_seed: Annotated[int, typer.Option("--split-seed")] = DEFAULT_SPLIT_SEED,
     min_gt_scans: Annotated[int, typer.Option("--min-gt-scans")] = 1,
@@ -302,18 +300,19 @@ def cli(
     wandb_run_name: Annotated[str | None, typer.Option("--wandb-run-name")] = None,
 ) -> None:
     """Evaluate 3D Dice and NSD for LynxSeg predictions."""
+    resolved_tolerances = list(DEFAULT_TOLERANCES_MM) if tolerances is None else tolerances
     task_spec = load_task_spec(config, task)
     summary = evaluate_directory(
-        pred_dir, data_root, task_spec, split, tolerances, val_holdout, split_seed, min_gt_scans, use_ts_labels, max_scans
+        pred_dir, data_root, task_spec, split, resolved_tolerances, val_holdout, split_seed, min_gt_scans, use_ts_labels, max_scans
     )
-    print(format_metrics_table(summary, tolerances_mm=tolerances))
+    print(format_metrics_table(summary, tolerances_mm=resolved_tolerances))
     if output_json is not None:
         output_json.parent.mkdir(parents=True, exist_ok=True)
         output_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     if wandb_project:
         import wandb
 
-        tol_keys = [format_tolerance_key(t) for t in tolerances]
+        tol_keys = [format_tolerance_key(t) for t in resolved_tolerances]
         run = wandb.init(project=wandb_project, name=wandb_run_name or f"eval-{task}-{split}", config={"task": task, "split": split})
         rows = [
             [name, info["scans"], info["dice"], *(info[k] for k in tol_keys), info["included_in_mean"]]

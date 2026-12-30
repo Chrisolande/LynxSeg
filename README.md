@@ -2,7 +2,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.12%2B-3776ab?logo=python&logoColor=white)
 ![PyTorch](https://img.shields.io/badge/PyTorch-2.0%2B-ee4c2c?logo=pytorch&logoColor=white)
-[![W&B Report](https://img.shields.io/badge/W%26B-Report-ffbe00?logo=weightsandbiases&logoColor=black)](https://forge.coreweave.com/wandb/olandechris-/lynxseg/reports/LynxSeg-Multi-anatomy-Segmentation-Study--VmlldzoxODQ4OTU4MQ?accessToken=n4s45g8y0ci26osiwqo8omg5mwhpfkf8p2en2gyylszyi36b998mqti38cu25csg)
+[![W&B Report](https://img.shields.io/badge/W%26B-Report-ffbe00?logo=weightsandbiases&logoColor=black)](https://forge.coreweave.com/wandb/olandechris-/lynxseg/reports/LynxSeg-Multi-anatomy-Segmentation-Study--VmlldzoxODQ4OTU4MQ)
 ![License](https://img.shields.io/badge/License-MIT-22c55e)
 
 Compact, T4-Tensor-Core-native 3D CT segmentation (`LynxSeg3D`, `12.03M` params) with Feature-Ring Streaming Inference, Organ-Presence False-Positive Gating, and Progressive Patch Scaling (PGPS) for **TotalSegmentator v3.0.0** tasks (`abdomen14`, `thorax7`, `spine26`).
@@ -43,8 +43,8 @@ LynxSeg/
 ├── configs/
 │   └── tasks.yaml                 # Task specs, label maps, TotalSegmentator IDs
 ├── lynxseg/
-│   ├── models/                    # blocks.py, lynxseg.py, resenc_unet.py
-│   ├── losses/                    # focal.py, cldice.py, distill.py, composite.py, dice_ce.py
+│   ├── models/                    # blocks.py, lynxseg.py, checkpoint.py
+│   ├── losses/                    # focal.py, cldice.py, composite.py
 │   ├── inference/                 # preprocess.py, sliding_window.py, resample.py, feature_ring.py, pipeline.py
 │   ├── augment.py                 # GPU 3D spatial & FOV augmentations
 │   ├── io_utils.py                # NIfTI / DICOM / NRRD / MHA I/O with ISA-L gzip
@@ -52,21 +52,21 @@ LynxSeg/
 │   ├── registry.py                # Model packaging (safetensors + model.json)
 │   └── cli.py                     # lynxseg CLI entrypoint
 ├── training/
-│   ├── dataset.py                 # Memory-mapped patch dataset & coordinate sampling
-│   ├── scheduler.py               # Wall-clock poly & warmup-cosine schedulers
+│   ├── config.py                  # TrainConfig dataclass
+│   ├── tasks.py                   # TaskSpec YAML schema & split discovery
+│   ├── io.py                      # Volume/label loading & intensity stats
+│   ├── dataset.py                 # Memory-mapped patch dataset & DataLoader
+│   ├── scheduler.py               # AdamW, wall-clock warmup-cosine LR & EMA
+│   ├── checkpoint.py              # Atomic checkpointing & optional HF sync
+│   ├── eval.py                    # Validation Dice & W&B tracker helpers
 │   ├── wandb_utils.py             # 3-plane error-map tables & artifact logging
 │   └── train.py                   # DDP + AMP + EMA + PGPS training loop
 ├── scripts/
-│   ├── pull_totalseg_v3.py        # Download, extract, and pack TotalSegmentator v3.0.0
+│   ├── pull_totalseg_v3.py        # Download & stream-pack TotalSegmentator v3.0.0
 │   ├── eval_metrics.py            # Dice and multi-tolerance NSD evaluation
-│   ├── export_package.py          # Export checkpoint to safetensors + model.json
-│   ├── build_presentation_figures.py
-│   ├── render_3d_demo.py          # 3D marching-cubes turntable GIF & 4-view PNG
-│   ├── kaggle_runner.py           # Remote Kaggle kernel runner
-│   └── bench_lynxseg_gpu.py       # GPU throughput & VRAM benchmarking
+│   └── export_package.py          # Export checkpoint to safetensors + model.json
 ├── outputs/                       # Official 109-scan held-out test evaluation JSONs
-├── assets/                        # Presentation figures
-└── tests/                         # Unit, parity, streaming, and loss regression tests
+└── assets/                        # Presentation figures
 ```
 
 ## 4. Mathematical Formulations
@@ -95,14 +95,15 @@ $$\mathcal{L}_{\text{total}} = \sum_{s} w_s\,\mathcal{L}_{\text{UF}}^{(s)} + \la
 pip install -e .
 ```
 
-For training, evaluation, and tests:
+For training and evaluation:
 
 ```bash
 pip install -e ".[dev]"
-pip install -r requirements.txt
 ```
 
-### Environment Variables
+### Environment Variables (Optional)
+
+Only needed if you log training runs to Weights & Biases or push checkpoints to a private Hugging Face Hub repository:
 
 ```bash
 export WANDB_API_KEY=<your-wandb-key>
@@ -135,8 +136,7 @@ written_paths = lynxseg.predict(
 ### Data Preparation
 
 ```bash
-python3 -m scripts.pull_totalseg_v3 \
-  --tasks spine26 --pack-task spine26 --workers 4 --delete-raw-after-pack
+python3 -m scripts.pull_totalseg_v3 --task spine26 --workers 4
 ```
 
 ### Training (2×GPU DDP + FP16 + PGPS)
@@ -146,28 +146,20 @@ python3 -m accelerate.commands.launch --num_processes=2 --mixed_precision=fp16 \
   -m training.train \
   --data-root /path/to/packed_spine26 \
   --output-dir runs/lynxseg_spine26 \
-  --task spine26 --model-arch lynxseg_base_d --loss-name lynxseg \
-  --optimizer-name adamw --scheduler-name cosine \
+  --task spine26 --model-arch lynxseg_base_d \
   --budget-hours 6.0 --phase1-patch-size 96 96 96 --phase1-batch-size 4 --phase1-fraction 0.6 \
   --batch-size 2 --initial-lr 0.0015 --ema-decay 0.999 --compile-model --wandb-project lynxseg
 ```
 
-### Evaluation & Visualization
+### Evaluation
 
 ```bash
-# Regenerate standalone presentation PNGs from outputs/
-python scripts/build_presentation_figures.py
-
-# Render 3D marching-cubes turntable GIF and 4-view PNG from a real CT prediction
-python scripts/render_3d_demo.py --mask pred_spine26.nii.gz --out-gif assets/spine26_3d.gif --out-png assets/spine26_3d.png
-
-# Run test suite
-pytest -v
+python3 -m scripts.eval_metrics --pred-dir /path/to/preds --data-root /path/to/data --task spine26
 ```
 
 ## 7. Weights & Biases Integration
 
-**Full Report:** [LynxSeg Multi-anatomy Segmentation Study](https://forge.coreweave.com/wandb/olandechris-/lynxseg/reports/LynxSeg-Multi-anatomy-Segmentation-Study--VmlldzoxODQ4OTU4MQ?accessToken=n4s45g8y0ci26osiwqo8omg5mwhpfkf8p2en2gyylszyi36b998mqti38cu25csg)
+**Full Report:** [LynxSeg Multi-anatomy Segmentation Study](https://forge.coreweave.com/wandb/olandechris-/lynxseg/reports/LynxSeg-Multi-anatomy-Segmentation-Study--VmlldzoxODQ4OTU4MQ)
 
 Each training run logs validation curves (`val/loss`, `val/ce`, `val/dice`, `val/mean_dice`), a sortable 3-plane `val/predictions_table` (`raw_ct`, interactive `ground_truth` and `prediction` masks, RGB `error_map` with FN=red, FP=cyan, class confusion=amber), held-out test tables (`test/per_structure_table`, `test/per_case_table`, `test/predictions_table`), and a final model artifact (`lynxseg-<task>:best,final`):
 

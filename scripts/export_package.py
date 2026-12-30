@@ -1,7 +1,5 @@
 """Export a trained LynxSeg checkpoint to a standalone safetensors + model.json package."""
 
-from __future__ import annotations
-
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -19,9 +17,7 @@ from lynxseg.registry import (
     normalize_window_size,
     save_metadata,
 )
-from training.dataset import TaskSpec, load_task_spec, load_tasks_yaml
-
-DEFAULT_TASKS_YAML = Path(__file__).resolve().parent.parent / "configs" / "tasks.yaml"
+from training.dataset import DEFAULT_TASKS_YAML, TaskSpec, load_task_spec, load_tasks_yaml
 
 DTYPE_MAP: dict[str, torch.dtype] = {
     "float32": torch.float32,

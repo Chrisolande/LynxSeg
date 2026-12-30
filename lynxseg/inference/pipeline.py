@@ -1,7 +1,5 @@
 """End-to-end GPU-resident 3D CT segmentation inference pipeline."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 
 import numpy as np

@@ -1,7 +1,5 @@
 """Differentiable 3D morphological soft-clDice loss (arXiv:2003.07311)."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 
 import torch

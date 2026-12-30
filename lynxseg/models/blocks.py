@@ -1,7 +1,5 @@
 """Reusable 3D convolutional, residual, normalization, and upsampling blocks."""
 
-from __future__ import annotations
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -120,113 +118,7 @@ class FastUpBlock3D(nn.Module):
         return self.grn(h)
 
 
-class BasicResidualBlock3D(nn.Module):
-    """3D post-activation residual block following nnU-Net BasicBlockD."""
-
-    def __init__(
-        self,
-        in_channels: int,
-        out_channels: int,
-        stride: int = 1,
-        negative_slope: float = 0.01,
-    ) -> None:
-        super().__init__()
-        self.conv1 = nn.Conv3d(
-            in_channels,
-            out_channels,
-            kernel_size=3,
-            stride=stride,
-            padding=1,
-            bias=True,
-        )
-        self.norm1 = nn.InstanceNorm3d(out_channels, affine=True)
-        self.act1 = nn.LeakyReLU(negative_slope=negative_slope, inplace=True)
-
-        self.conv2 = nn.Conv3d(
-            out_channels,
-            out_channels,
-            kernel_size=3,
-            stride=1,
-            padding=1,
-            bias=True,
-        )
-        self.norm2 = nn.InstanceNorm3d(out_channels, affine=True)
-        self.act2 = nn.LeakyReLU(negative_slope=negative_slope, inplace=True)
-
-        if stride != 1 or in_channels != out_channels:
-            skip_layers: list[nn.Module] = []
-            if stride != 1:
-                skip_layers.append(nn.AvgPool3d(kernel_size=stride, stride=stride))
-            skip_layers.extend(
-                [
-                    nn.Conv3d(
-                        in_channels,
-                        out_channels,
-                        kernel_size=1,
-                        stride=1,
-                        padding=0,
-                        bias=True,
-                    ),
-                    nn.InstanceNorm3d(out_channels, affine=True),
-                ]
-            )
-            self.skip: nn.Module = nn.Sequential(*skip_layers)
-        else:
-            self.skip = nn.Identity()
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        residual = self.skip(x)
-        out = self.conv1(x)
-        out = self.norm1(out)
-        out = self.act1(out)
-        out = self.conv2(out)
-        out = self.norm2(out)
-        out = out + residual
-        out = self.act2(out)
-        return out
-
-
-class DecoderStage3D(nn.Module):
-    """Single decoder upsampling stage with 1 conv block after concatenation."""
-
-    def __init__(
-        self,
-        in_channels: int,
-        skip_channels: int,
-        out_channels: int,
-        negative_slope: float = 0.01,
-    ) -> None:
-        super().__init__()
-        self.upsample = nn.ConvTranspose3d(
-            in_channels,
-            out_channels,
-            kernel_size=2,
-            stride=2,
-            bias=True,
-        )
-        self.conv = nn.Conv3d(
-            out_channels + skip_channels,
-            out_channels,
-            kernel_size=3,
-            stride=1,
-            padding=1,
-            bias=True,
-        )
-        self.norm = nn.InstanceNorm3d(out_channels, affine=True)
-        self.act = nn.LeakyReLU(negative_slope=negative_slope, inplace=True)
-
-    def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
-        x = self.upsample(x)
-        x = torch.cat([x, skip], dim=1)
-        x = self.conv(x)
-        x = self.norm(x)
-        x = self.act(x)
-        return x
-
-
 __all__ = [
-    "BasicResidualBlock3D",
-    "DecoderStage3D",
     "FastResBlock3D",
     "FastUpBlock3D",
     "GRN3D",

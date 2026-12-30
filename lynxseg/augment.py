@@ -1,7 +1,5 @@
 """Fast batched GPU-resident 3D CT affine and intensity augmentations in pure PyTorch (no flipping)."""
 
-from __future__ import annotations
-
 import math
 from dataclasses import dataclass
 
@@ -193,10 +191,10 @@ class GPUAugmentation3D(nn.Module):
                 lo_r, hi_r = float(cfg.fov_trunc_range[0]), float(cfg.fov_trunc_range[1])
                 for b_idx in fov_mask_cpu.nonzero(as_tuple=False).squeeze(-1).tolist():
                     ratios = torch.empty(3).uniform_(lo_r, hi_r).tolist()
-                    spans = [max(4, min(ax_len, int(round(ax_len * r)))) for ax_len, r in zip((d_len, h_len, w_len), ratios)]
+                    spans = [max(4, min(ax_len, int(round(ax_len * r)))) for ax_len, r in zip((d_len, h_len, w_len), ratios, strict=True)]
                     starts = [
                         int(torch.randint(0, ax_len - span + 1, (1,)).item()) if ax_len > span else 0
-                        for ax_len, span in zip((d_len, h_len, w_len), spans)
+                        for ax_len, span in zip((d_len, h_len, w_len), spans, strict=True)
                     ]
                     keep = torch.zeros((d_len, h_len, w_len), device=device, dtype=torch.bool)
                     keep[

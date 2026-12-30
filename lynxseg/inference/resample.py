@@ -1,7 +1,5 @@
 """Memory-bounded slabwise trilinear logit resampling and GPU argmax."""
 
-from __future__ import annotations
-
 import torch
 import torch.nn.functional as F
 

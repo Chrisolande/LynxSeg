@@ -1,7 +1,5 @@
 """Multi-scale composite training loss for LynxSeg3D."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 
 import torch
@@ -9,7 +7,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from lynxseg.losses.cldice import SoftClDice3DLoss
-from lynxseg.losses.distill import CWDLoss3D
 from lynxseg.losses.focal import AsymmetricUnifiedFocalLoss
 
 DEFAULT_DS_WEIGHTS: tuple[float, ...] = (1.0, 0.5, 0.25, 0.125)
@@ -34,8 +31,6 @@ class LynxSegCompositeLoss(nn.Module):
         cldice_iters: int = 3,
         presence_weight: float = 0.20,
         ds_weights: Sequence[float] = DEFAULT_DS_WEIGHTS,
-        cwd_weight: float = 0.0,
-        cwd_temperature: float = 4.0,
         ignore_index: int = -100,
     ) -> None:
         super().__init__()
@@ -44,7 +39,6 @@ class LynxSegCompositeLoss(nn.Module):
         self.ds_weights = tuple(w / w_sum for w in raw_w)
         self.cldice_weight = float(cldice_weight)
         self.presence_weight = float(presence_weight)
-        self.cwd_weight = float(cwd_weight)
 
         self.seg_loss = AsymmetricUnifiedFocalLoss(
             weight=uf_weight,
@@ -57,7 +51,6 @@ class LynxSegCompositeLoss(nn.Module):
             tubular_classes=tubular_classes,
             num_iters=cldice_iters,
         )
-        self.cwd_loss = CWDLoss3D(temperature=cwd_temperature)
 
     def downsample_target(self, target: torch.Tensor, spatial_size: tuple[int, int, int]) -> torch.Tensor:
         if tuple(target.shape[1:]) == spatial_size:
@@ -83,7 +76,6 @@ class LynxSegCompositeLoss(nn.Module):
         target: torch.Tensor,
         deep_supervision: Sequence[torch.Tensor] = (),
         presence_logits: torch.Tensor | None = None,
-        teacher_logits: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(total_loss, focal_ce_fullres, tversky_fullres)`` for unified logging."""
         if target.ndim == logits.ndim and target.shape[1] == 1:
@@ -121,9 +113,6 @@ class LynxSegCompositeLoss(nn.Module):
             pres_loss = F.binary_cross_entropy_with_logits(presence_logits.float(), pres_targets)
             total = total + self.presence_weight * pres_loss
 
-        if self.cwd_weight > 0.0 and teacher_logits is not None:
-            total = total + self.cwd_weight * self.cwd_loss(logits, teacher_logits)
-
         return total, focal_ce, tversky
 
     def forward(
@@ -132,14 +121,12 @@ class LynxSegCompositeLoss(nn.Module):
         target: torch.Tensor,
         deep_supervision: Sequence[torch.Tensor] = (),
         presence_logits: torch.Tensor | None = None,
-        teacher_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         total, _, _ = self.forward_with_components(
             logits,
             target,
             deep_supervision=deep_supervision,
             presence_logits=presence_logits,
-            teacher_logits=teacher_logits,
         )
         return total
 

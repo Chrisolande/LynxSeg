@@ -1,14 +1,11 @@
 """LynxSeg3D: T4/Tensor-Core-native clean-room compact 3D CT segmentation architecture."""
 
-from __future__ import annotations
-
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from lynxseg.models.blocks import FastResBlock3D, FastUpBlock3D
 
@@ -230,50 +227,9 @@ def build_lynxseg(
     )
 
 
-def upkern_load_state_dict(
-    model: nn.Module,
-    source_state: Mapping[str, torch.Tensor],
-    skip_prefixes: Sequence[str] = (),
-) -> tuple[list[str], list[str], list[str]]:
-    """Load weights with MedNeXt UpKern trilinear kernel upsampling for 5D conv kernels."""
-    target_state = model.state_dict()
-    loaded: list[str] = []
-    upsampled: list[str] = []
-    skipped: list[str] = []
-    merged: dict[str, torch.Tensor] = {}
-
-    for key, src_tensor in source_state.items():
-        if any(key.startswith(prefix) for prefix in skip_prefixes) or key not in target_state:
-            skipped.append(key)
-            continue
-        dst_tensor = target_state[key]
-        if dst_tensor.shape == src_tensor.shape:
-            merged[key] = src_tensor
-            loaded.append(key)
-        elif (
-            src_tensor.ndim == 5
-            and dst_tensor.ndim == 5
-            and src_tensor.shape[:2] == dst_tensor.shape[:2]
-            and src_tensor.shape[2:] != dst_tensor.shape[2:]
-        ):
-            merged[key] = F.interpolate(
-                src_tensor.float(),
-                size=tuple(dst_tensor.shape[2:]),
-                mode="trilinear",
-                align_corners=False,
-            ).to(dtype=dst_tensor.dtype)
-            upsampled.append(key)
-        else:
-            skipped.append(key)
-
-    model.load_state_dict(merged, strict=False)
-    return loaded, upsampled, skipped
-
-
 __all__ = [
     "LYNXSEG_PRESETS",
     "LynxSeg3D",
     "LynxSegOutputs",
     "build_lynxseg",
-    "upkern_load_state_dict",
 ]

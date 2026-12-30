@@ -1,6 +1,6 @@
 """GPU-resident Gaussian-weighted 3D sliding-window inference fallback."""
 
-from __future__ import annotations
+from collections import OrderedDict
 
 import torch
 import torch.nn as nn
@@ -8,7 +8,8 @@ import torch.nn.functional as F
 
 from lynxseg.inference.preprocess import GAUSSIAN_MIN_WEIGHT
 
-GAUSSIAN_WEIGHT_CACHE: dict[tuple[tuple[int, int, int], float, str, torch.dtype], torch.Tensor] = {}
+GAUSSIAN_CACHE_MAX_SIZE = 16
+GAUSSIAN_WEIGHT_CACHE: OrderedDict[tuple[tuple[int, int, int], float, str, torch.dtype], torch.Tensor] = OrderedDict()
 
 
 def compute_tile_starts(length: int, window: int, step_size: float) -> list[int]:
@@ -33,6 +34,7 @@ def get_gaussian_weight_map(
     key = (window_size, float(sigma_scale), str(device), dtype)
     cached = GAUSSIAN_WEIGHT_CACHE.get(key)
     if cached is not None:
+        GAUSSIAN_WEIGHT_CACHE.move_to_end(key)
         return cached
 
     axes: list[torch.Tensor] = []
@@ -44,6 +46,8 @@ def get_gaussian_weight_map(
     weight = weight / weight.max().clamp_min(1e-6)
     weight = weight.clamp_min(GAUSSIAN_MIN_WEIGHT).to(dtype=dtype)
     GAUSSIAN_WEIGHT_CACHE[key] = weight
+    if len(GAUSSIAN_WEIGHT_CACHE) > GAUSSIAN_CACHE_MAX_SIZE:
+        GAUSSIAN_WEIGHT_CACHE.popitem(last=False)
     return weight
 
 

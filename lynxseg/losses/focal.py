@@ -1,7 +1,5 @@
 """Asymmetric Unified Focal Loss (arXiv:2102.04525 Eq. 20-22)."""
 
-from __future__ import annotations
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F

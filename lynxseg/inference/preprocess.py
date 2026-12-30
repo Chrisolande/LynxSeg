@@ -1,9 +1,8 @@
 """Inference configuration, spacing math, body bounding-box crop, and HU normalization."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Self
 
 import torch
 
@@ -38,7 +37,7 @@ class InferenceConfig:
     presence_threshold: float = 0.0
 
     @classmethod
-    def from_metadata(cls, metadata: ModelMetadata, **overrides: object) -> InferenceConfig:
+    def from_metadata(cls, metadata: ModelMetadata, **overrides: object) -> Self:
         params: dict[str, object] = {
             "window_size": tuple(int(v) for v in metadata.window_size),
             "step_size": float(metadata.step_size),
@@ -62,7 +61,7 @@ def needs_resampling(
     tol: float = DEFAULT_RESAMPLE_TOL,
 ) -> bool:
     """Return True if any axis spacing differs from target by more than ``tol``."""
-    return any(abs(float(s) - t) / t > tol for s, t in zip(spacing_zyx, as_spacing_triple(target_spacing)))
+    return any(abs(float(s) - t) / t > tol for s, t in zip(spacing_zyx, as_spacing_triple(target_spacing), strict=True))
 
 
 def compute_resampled_shape(
@@ -73,7 +72,7 @@ def compute_resampled_shape(
     """Compute integer output shape `(Z, Y, X)` for spacing resampling."""
     out = [
         max(1, int(round(float(size) * float(s_in) / s_out)))
-        for size, s_in, s_out in zip(shape_zyx, src_spacing_zyx, as_spacing_triple(dst_spacing_zyx))
+        for size, s_in, s_out in zip(shape_zyx, src_spacing_zyx, as_spacing_triple(dst_spacing_zyx), strict=True)
     ]
     return (out[0], out[1], out[2])
 

@@ -1,6 +1,4 @@
-"""Wall-clock learning rate schedulers, EMA, and optimizer utilities for LynxSeg."""
-
-from __future__ import annotations
+"""Wall-clock warmup-cosine LR scheduler, EMA, and AdamW optimizer for LynxSeg."""
 
 import copy
 import math
@@ -12,141 +10,14 @@ import torch
 from torch import nn
 from torch.optim.lr_scheduler import LRScheduler
 
-DEFAULT_INITIAL_LR = 0.01
-DEFAULT_MOMENTUM = 0.99
-DEFAULT_WEIGHT_DECAY = 3e-5
-DEFAULT_POLY_POWER = 0.9
-
-
-def compute_poly_lr(
-    progress: float,
-    initial_lr: float = DEFAULT_INITIAL_LR,
-    power: float = DEFAULT_POLY_POWER,
-    min_lr: float = 0.0,
-) -> float:
-    """Compute polynomial-decayed learning rate for progress in [0, 1]."""
-    clamped = max(0.0, min(1.0, float(progress)))
-    return max(float(min_lr), float(initial_lr) * ((1.0 - clamped) ** float(power)))
-
-
-def build_optimizer(
-    model: nn.Module,
-    lr: float = DEFAULT_INITIAL_LR,
-    momentum: float = DEFAULT_MOMENTUM,
-    nesterov: bool = True,
-    weight_decay: float = DEFAULT_WEIGHT_DECAY,
-) -> torch.optim.SGD:
-    """Construct the SGD optimizer (fused CUDA when available)."""
-    params = list(model.parameters())
-    use_fused = bool(params) and all(p.is_cuda for p in params)
-    kwargs: dict[str, Any] = {
-        "lr": lr,
-        "momentum": momentum,
-        "nesterov": nesterov,
-        "weight_decay": weight_decay,
-    }
-    if use_fused:
-        try:
-            return torch.optim.SGD(params, fused=True, **kwargs)
-        except (TypeError, RuntimeError):
-            pass
-    return torch.optim.SGD(params, **kwargs)
-
-
-class WallClockPolyScheduler(LRScheduler):
-    """Polynomial LR scheduler driven by monotonic wall-clock elapsed time."""
-
-    def __init__(
-        self,
-        optimizer: torch.optim.Optimizer,
-        budget_seconds: float,
-        initial_lr: float | None = None,
-        power: float = DEFAULT_POLY_POWER,
-        min_lr: float = 0.0,
-        time_fn: Callable[[], float] = time.monotonic,
-        elapsed_offset: float = 0.0,
-    ) -> None:
-        if budget_seconds <= 0.0:
-            raise ValueError(f"budget_seconds must be > 0, got {budget_seconds}")
-        if power < 0.0:
-            raise ValueError(f"power must be >= 0, got {power}")
-        if elapsed_offset < 0.0:
-            raise ValueError(f"elapsed_offset must be >= 0, got {elapsed_offset}")
-
-        self.budget_seconds = float(budget_seconds)
-        self.power = float(power)
-        self.min_lr = float(min_lr)
-        self.time_fn = time_fn
-        self.elapsed_offset = float(elapsed_offset)
-        self.start_time: float | None = None
-        self.last_progress = 0.0
-        self.pending_now: float | None = None
-        self.ready = False
-        self.last_lr: list[float] = []
-
-        if initial_lr is not None:
-            for group in optimizer.param_groups:
-                group["lr"] = float(initial_lr)
-
-        super().__init__(optimizer)
-        self.last_lr = [float(g["lr"]) for g in optimizer.param_groups]
-        self.ready = True
-
-    def start(self, now: float | None = None) -> float:
-        self.start_time = float(self.time_fn() if now is None else now)
-        return self.start_time
-
-    def elapsed_seconds(self, now: float | None = None) -> float:
-        if self.start_time is None:
-            return self.elapsed_offset
-        current = float(self.time_fn() if now is None else now)
-        return max(0.0, current - self.start_time) + self.elapsed_offset
-
-    def progress(self, now: float | None = None) -> float:
-        return min(1.0, self.elapsed_seconds(now) / self.budget_seconds)
-
-    def should_stop(self, now: float | None = None) -> bool:
-        return self.elapsed_seconds(now) >= self.budget_seconds
-
-    def remaining_seconds(self, now: float | None = None) -> float:
-        return max(0.0, self.budget_seconds - self.elapsed_seconds(now))
-
-    def get_lr(self, now: float | None = None) -> list[float]:
-        prog = self.progress(self.pending_now if now is None else now)
-        self.last_progress = prog
-        return [compute_poly_lr(prog, base_lr, self.power, self.min_lr) for base_lr in self.base_lrs]
-
-    def get_last_lr(self) -> list[float]:
-        return list(self.last_lr)
-
-    def step(self, now: float | None = None) -> list[float]:
-        if not self.ready:
-            return super().step() or list(self.base_lrs)
-        if self.start_time is None:
-            self.start(now)
-        new_lrs = self.get_lr(now)
-        for group, lr in zip(self.optimizer.param_groups, new_lrs):
-            group["lr"] = lr
-        self.last_epoch += 1
-        self.last_lr = list(new_lrs)
-        return new_lrs
-
-    def state_dict(self) -> dict[str, Any]:
-        state = {k: v for k, v in super().state_dict().items() if k not in {"time_fn", "pending_now", "ready"}}
-        state["elapsed_offset"] = self.elapsed_seconds()
-        state["start_time"] = None
-        return state
-
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        cleaned = {k: v for k, v in state_dict.items() if k not in {"time_fn", "pending_now", "ready"}}
-        super().load_state_dict(cleaned)
-        self.start_time = None
+DEFAULT_INITIAL_LR = 1.5e-3
+DEFAULT_WEIGHT_DECAY = 1e-4
 
 
 def build_adamw_optimizer(
     model: nn.Module,
-    lr: float = 1.5e-3,
-    weight_decay: float = 1e-4,
+    lr: float = DEFAULT_INITIAL_LR,
+    weight_decay: float = DEFAULT_WEIGHT_DECAY,
     betas: tuple[float, float] = (0.9, 0.999),
     eps: float = 1e-8,
 ) -> torch.optim.AdamW:
@@ -198,7 +69,7 @@ def compute_warmup_cosine_lr(
 
 
 class WallClockWarmupCosineScheduler(LRScheduler):
-    """Wall-clock cosine LR scheduler with step-based linear warmup (SegLite-CT / MedNeXt-v2)."""
+    """Wall-clock cosine LR scheduler with step-based linear warmup."""
 
     def __init__(
         self,
@@ -212,6 +83,9 @@ class WallClockWarmupCosineScheduler(LRScheduler):
     ) -> None:
         if budget_seconds <= 0.0:
             raise ValueError(f"budget_seconds must be > 0, got {budget_seconds}")
+        if elapsed_offset < 0.0:
+            raise ValueError(f"elapsed_offset must be >= 0, got {elapsed_offset}")
+
         self.budget_seconds = float(budget_seconds)
         self.min_lr = float(min_lr)
         self.warmup_steps = max(0, int(warmup_steps))
@@ -268,7 +142,7 @@ class WallClockWarmupCosineScheduler(LRScheduler):
         if self.start_time is None:
             self.start(now)
         new_lrs = self.get_lr(now)
-        for group, lr in zip(self.optimizer.param_groups, new_lrs):
+        for group, lr in zip(self.optimizer.param_groups, new_lrs, strict=True):
             group["lr"] = lr
         self.step_count += 1
         self.last_epoch += 1
@@ -288,7 +162,7 @@ class WallClockWarmupCosineScheduler(LRScheduler):
 
 
 class ModelEMA:
-    """Exponential Moving Average of model weights (decay=0.999, SegLite-CT App. E3)."""
+    """Exponential Moving Average of model weights (decay=0.999)."""
 
     def __init__(self, model: nn.Module, decay: float = 0.999) -> None:
         self.decay = float(decay)
@@ -300,7 +174,6 @@ class ModelEMA:
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         self.num_updates += 1
-        # Warm up effective decay early so EMA tracks rapidly moving initial weights.
         eff_decay = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
         src_state = model.state_dict()
         for key, dst_val in self.ema_model.state_dict().items():
@@ -322,14 +195,9 @@ class ModelEMA:
 
 __all__ = [
     "DEFAULT_INITIAL_LR",
-    "DEFAULT_MOMENTUM",
-    "DEFAULT_POLY_POWER",
     "DEFAULT_WEIGHT_DECAY",
     "ModelEMA",
-    "WallClockPolyScheduler",
     "WallClockWarmupCosineScheduler",
     "build_adamw_optimizer",
-    "build_optimizer",
-    "compute_poly_lr",
     "compute_warmup_cosine_lr",
 ]

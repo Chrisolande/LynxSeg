@@ -1,7 +1,5 @@
 """LynxSeg: Compact 3D CT segmentation models and GPU-resident streaming inference."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -22,29 +20,19 @@ from lynxseg.losses import (
     DEFAULT_DS_WEIGHTS,
     DEFAULT_TUBULAR_CLASSES_BY_TASK,
     AsymmetricUnifiedFocalLoss,
-    CWDLoss3D,
-    DiceCELoss,
     LynxSegCompositeLoss,
-    PresentClassSoftDiceLoss,
     SoftClDice3DLoss,
 )
 from lynxseg.models import (
-    DEFAULT_BLOCKS_PER_STAGE,
-    DEFAULT_CHANNELS,
-    DEFAULT_STRIDES,
     GRN3D,
     LYNXSEG_PRESETS,
-    BasicResidualBlock3D,
-    DecoderStage3D,
     FastResBlock3D,
     FastUpBlock3D,
     LynxSeg3D,
     LynxSegOutputs,
-    ResidualEncoderUNet3D,
     build_lynxseg,
     count_parameters,
     load_warm_start_weights,
-    upkern_load_state_dict,
 )
 from lynxseg.postprocess import (
     DEFAULT_MIN_VOLUME_MM3_BY_TASK,
@@ -200,21 +188,14 @@ def predict(
 __all__ = [
     "__version__",
     "CONFIG_FILENAME",
-    "DEFAULT_BLOCKS_PER_STAGE",
-    "DEFAULT_CHANNELS",
     "DEFAULT_DS_WEIGHTS",
     "DEFAULT_HF_REPO_ID",
     "DEFAULT_MIN_VOLUME_MM3_BY_TASK",
     "DEFAULT_MODEL_VERSIONS",
-    "DEFAULT_STRIDES",
     "DEFAULT_TUBULAR_CLASSES_BY_TASK",
     "LYNXSEG_PRESETS",
     "MODEL_FILENAME",
     "AsymmetricUnifiedFocalLoss",
-    "BasicResidualBlock3D",
-    "CWDLoss3D",
-    "DecoderStage3D",
-    "DiceCELoss",
     "FastResBlock3D",
     "FastUpBlock3D",
     "GRN3D",
@@ -224,8 +205,6 @@ __all__ = [
     "LynxSegCompositeLoss",
     "LynxSegOutputs",
     "ModelMetadata",
-    "PresentClassSoftDiceLoss",
-    "ResidualEncoderUNet3D",
     "SoftClDice3DLoss",
     "VolumeData",
     "VolumeGeometry",
@@ -251,5 +230,4 @@ __all__ = [
     "save_segmentation",
     "streaming_feature_ring_inference",
     "supports_feature_ring_streaming",
-    "upkern_load_state_dict",
 ]

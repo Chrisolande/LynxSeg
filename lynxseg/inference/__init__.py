@@ -1,7 +1,5 @@
 """GPU-resident 3D CT segmentation inference package."""
 
-from __future__ import annotations
-
 from lynxseg.inference.feature_ring import (
     apply_presence_lut_gating,
     compile_for_streaming,

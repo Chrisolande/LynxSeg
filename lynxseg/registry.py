@@ -1,23 +1,14 @@
-from __future__ import annotations
-
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import torch
 import torch.nn as nn
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from lynxseg.models import (
-    DEFAULT_BLOCKS_PER_STAGE,
-    DEFAULT_CHANNELS,
-    DEFAULT_STRIDES,
-    LYNXSEG_PRESETS,
-    LynxSeg3D,
-    ResidualEncoderUNet3D,
-)
+from lynxseg.models import LYNXSEG_PRESETS, LynxSeg3D
 
 CONFIG_FILENAME = "model.json"
 MODEL_FILENAME = "model.safetensors"
@@ -87,37 +78,24 @@ class ModelMetadata(BaseModel):
         return normalize_window_size(value)
 
     @model_validator(mode="after")
-    def populate_architecture_defaults(self) -> ModelMetadata:
+    def populate_architecture_defaults(self) -> Self:
         raw_arch = self.architecture or {}
         num_classes = int(raw_arch.get("num_classes", len(self.label_map) if self.label_map else 15))
         if self.label_map and 0 not in self.label_map and num_classes == len(self.label_map) + 1:
             self.label_map[0] = "background"
-        arch_type = str(raw_arch.get("arch_type", "resenc_unet")).lower()
-        if arch_type == "lynxseg":
-            preset = str(raw_arch.get("preset", "base_d")).lower()
-            defaults = LYNXSEG_PRESETS.get(preset, LYNXSEG_PRESETS["base_d"])
-            self.architecture = {
-                "arch_type": "lynxseg",
-                "preset": preset,
-                "in_channels": int(raw_arch.get("in_channels", 1)),
-                "num_classes": num_classes,
-                "channels": [int(c) for c in raw_arch.get("channels", defaults["channels"])],
-                "enc_blocks": [int(b) for b in raw_arch.get("enc_blocks", defaults["enc_blocks"])],
-                "trunk_dilations": [int(d) for d in raw_arch.get("trunk_dilations", defaults["trunk_dilations"])],
-                "use_grn_stages": [bool(g) for g in raw_arch.get("use_grn_stages", defaults["use_grn_stages"])],
-                "deep_supervision": bool(raw_arch.get("deep_supervision", True)),
-            }
-        else:
-            self.architecture = {
-                "arch_type": "resenc_unet",
-                "in_channels": int(raw_arch.get("in_channels", 1)),
-                "num_classes": num_classes,
-                "channels": [int(c) for c in raw_arch.get("channels", DEFAULT_CHANNELS)],
-                "blocks_per_stage": [int(b) for b in raw_arch.get("blocks_per_stage", DEFAULT_BLOCKS_PER_STAGE)],
-                "strides": [int(s) for s in raw_arch.get("strides", DEFAULT_STRIDES)],
-                "negative_slope": float(raw_arch.get("negative_slope", 0.01)),
-                "deep_supervision": bool(raw_arch.get("deep_supervision", False)),
-            }
+        preset = str(raw_arch.get("preset", "base_d")).lower()
+        defaults = LYNXSEG_PRESETS.get(preset, LYNXSEG_PRESETS["base_d"])
+        self.architecture = {
+            "arch_type": "lynxseg",
+            "preset": preset,
+            "in_channels": int(raw_arch.get("in_channels", 1)),
+            "num_classes": num_classes,
+            "channels": [int(c) for c in raw_arch.get("channels", defaults["channels"])],
+            "enc_blocks": [int(b) for b in raw_arch.get("enc_blocks", defaults["enc_blocks"])],
+            "trunk_dilations": [int(d) for d in raw_arch.get("trunk_dilations", defaults["trunk_dilations"])],
+            "use_grn_stages": [bool(g) for g in raw_arch.get("use_grn_stages", defaults["use_grn_stages"])],
+            "deep_supervision": bool(raw_arch.get("deep_supervision", True)),
+        }
         return self
 
     @property
@@ -125,16 +103,8 @@ class ModelMetadata(BaseModel):
         return int(self.architecture["num_classes"])
 
     @property
-    def spacing_tuple(self) -> tuple[float, float, float]:
-        return (float(self.spacing), float(self.spacing), float(self.spacing))
-
-    @property
     def extra(self) -> dict[str, Any]:
         return dict(self.model_extra or {})
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ModelMetadata:
-        return cls.model_validate(data)
 
     def to_dict(self) -> dict[str, Any]:
         payload = self.model_dump(mode="json")
@@ -192,9 +162,11 @@ def find_cached_package(cache_root: Path, task: str, version: str | None) -> Pat
         )
         return next((c for c in candidates if is_valid_package_dir(c)), None)
 
-    if (default_version := DEFAULT_MODEL_VERSIONS.get(task)) is not None:
-        if (exact := find_cached_package(cache_root, task, default_version)) is not None:
-            return exact
+    if (
+        (default_version := DEFAULT_MODEL_VERSIONS.get(task)) is not None
+        and (exact := find_cached_package(cache_root, task, default_version)) is not None
+    ):
+        return exact
     if is_valid_package_dir(cache_root / task):
         return cache_root / task
     prefix_matches = sorted(p for p in cache_root.iterdir() if p.name.startswith(f"{task}-v") and is_valid_package_dir(p))
@@ -268,27 +240,18 @@ def save_metadata(metadata: ModelMetadata, out_path: str | Path) -> Path:
     return path
 
 
-def build_model_from_metadata(metadata: ModelMetadata) -> nn.Module:
-    """Instantiate ``LynxSeg3D`` or ``ResidualEncoderUNet3D`` from ``ModelMetadata``."""
+def build_model_from_metadata(metadata: ModelMetadata) -> LynxSeg3D:
+    """Instantiate ``LynxSeg3D`` from ``ModelMetadata``."""
     arch = metadata.architecture
-    if str(arch.get("arch_type", "resenc_unet")).lower() == "lynxseg":
-        return LynxSeg3D(
-            in_channels=int(arch["in_channels"]),
-            num_classes=int(arch["num_classes"]),
-            channels=arch["channels"],
-            enc_blocks=arch["enc_blocks"],
-            trunk_dilations=arch["trunk_dilations"],
-            use_grn_stages=arch["use_grn_stages"],
-            deep_supervision=bool(arch.get("deep_supervision", True)),
-            preset=str(arch.get("preset", "base_d")),
-        )
-    return ResidualEncoderUNet3D(
+    return LynxSeg3D(
         in_channels=int(arch["in_channels"]),
         num_classes=int(arch["num_classes"]),
         channels=arch["channels"],
-        blocks_per_stage=arch["blocks_per_stage"],
-        strides=arch["strides"],
-        negative_slope=float(arch.get("negative_slope", 0.01)),
+        enc_blocks=arch["enc_blocks"],
+        trunk_dilations=arch["trunk_dilations"],
+        use_grn_stages=arch["use_grn_stages"],
+        deep_supervision=bool(arch.get("deep_supervision", True)),
+        preset=str(arch.get("preset", "base_d")),
     )
 
 
@@ -312,6 +275,6 @@ def load_package(
     model.to(target_device).eval()
     if channels_last_3d and target_device.type == "cuda":
         model = model.to(memory_format=torch.channels_last_3d)
-    if compile_model and hasattr(torch, "compile"):
+    if compile_model:
         model = torch.compile(model, mode="reduce-overhead")
     return LoadedModel(model=model, metadata=metadata, package_dir=package_dir, device=target_device)

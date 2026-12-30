@@ -1,7 +1,5 @@
 """Weights & Biases prediction table, error map, and model-artifact helpers for 3D CT segmentation."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -251,165 +249,6 @@ def log_wandb_checkpoint_artifact(
     return True
 
 
-def log_test_eval_to_wandb(
-    raw_summary: Mapping[str, Any],
-    gated_summary: Mapping[str, Any],
-    task_name: str,
-    label_map: Mapping[int, str],
-    run_id: str | None = None,
-    project: str = "lynxseg",
-    entity: str | None = None,
-    extra_summary: Mapping[str, Any] | None = None,
-    per_case_rows: list[Mapping[str, Any]] | None = None,
-    visual_case_entries: list[Mapping[str, Any]] | None = None,
-) -> bool:
-    """Log full-volume test evaluation metrics, tables, and interactive visual predictions table to W&B."""
-    try:
-        import wandb
-    except ImportError:
-        return False
-
-    init_kwargs: dict[str, Any] = {"project": project}
-    if entity:
-        init_kwargs["entity"] = entity
-    if run_id:
-        init_kwargs.update({"id": run_id, "resume": "must"})
-    else:
-        init_kwargs["name"] = f"{task_name}-test-eval"
-        init_kwargs["job_type"] = "eval"
-
-    owns_run = wandb.run is None
-    run = wandb.init(**init_kwargs) if owns_run else wandb.run
-    if run is None:
-        return False
-
-    try:
-        raw_ov = raw_summary.get("overall", {})
-        gate_ov = gated_summary.get("overall", {})
-        summary_updates: dict[str, Any] = {
-            "test/num_scans": int(gated_summary.get("num_scans", 0)),
-            "test/included_structures": int(gated_summary.get("included_structure_count", 0)),
-            "test/raw_dice": raw_ov.get("dice"),
-            "test/raw_nsd_2mm": raw_ov.get("nsd_2mm"),
-            "test/raw_nsd_3mm": raw_ov.get("nsd_3mm"),
-            "test/gated_dice": gate_ov.get("dice"),
-            "test/gated_nsd_2mm": gate_ov.get("nsd_2mm"),
-            "test/gated_nsd_3mm": gate_ov.get("nsd_3mm"),
-        }
-        if extra_summary:
-            for key, val in extra_summary.items():
-                summary_updates[f"test/{key}"] = val
-        for key, val in summary_updates.items():
-            run.summary[key] = val
-
-        struct_cols = [
-            "structure",
-            "class_id",
-            "scans",
-            "included",
-            "raw_dice",
-            "gated_dice",
-            "gated_dice_std",
-            "gated_nsd_2mm",
-            "gated_nsd_3mm",
-        ]
-        struct_data: list[list[Any]] = []
-        raw_ps = raw_summary.get("per_structure", {})
-        gate_ps = gated_summary.get("per_structure", {})
-        for name, ginfo in gate_ps.items():
-            rinfo = raw_ps.get(name, {})
-            struct_data.append(
-                [
-                    name,
-                    int(ginfo.get("class_id", 0)),
-                    int(ginfo.get("scans", 0)),
-                    bool(ginfo.get("included_in_mean", True)),
-                    rinfo.get("dice"),
-                    ginfo.get("dice"),
-                    ginfo.get("dice_std"),
-                    ginfo.get("nsd_2mm"),
-                    ginfo.get("nsd_3mm"),
-                ]
-            )
-        struct_data.sort(key=lambda r: float(r[5]) if r[5] is not None else 2.0)
-        log_payload: dict[str, Any] = {
-            "test/per_structure_table": wandb.Table(columns=struct_cols, data=struct_data),
-        }
-
-        if per_case_rows:
-            case_cols = ["case_id", "rank_tag", "mean_dice", "nsd_2mm", "nsd_3mm", "absent_fp", "infer_s"]
-            sorted_cases = sorted(
-                per_case_rows,
-                key=lambda r: float(r["mean_dice"]) if r.get("mean_dice") is not None else 2.0,
-            )
-            case_data = [[row.get(col) for col in case_cols] for row in sorted_cases]
-            log_payload["test/per_case_table"] = wandb.Table(columns=case_cols, data=case_data)
-            dices = [float(r["mean_dice"]) for r in sorted_cases if r.get("mean_dice") is not None]
-            if dices:
-                arr = np.asarray(dices, dtype=np.float64)
-                run.summary["test/case_dice_median"] = float(np.median(arr))
-                run.summary["test/case_dice_q25"] = float(np.percentile(arr, 25))
-                run.summary["test/case_dice_q75"] = float(np.percentile(arr, 75))
-                run.summary["test/case_dice_min"] = float(np.min(arr))
-                run.summary["test/case_dice_max"] = float(np.max(arr))
-
-        if visual_case_entries:
-            fg_items = [(int(cid), str(name)) for cid, name in sorted(label_map.items()) if int(cid) > 0]
-            class_set = build_wandb_class_set(label_map)
-            vis_cols = [
-                "case_id",
-                "rank_tag",
-                "plane",
-                "slice_idx",
-                "raw_ct",
-                "ground_truth",
-                "prediction",
-                "error_map",
-                "mean_dice",
-                "nsd_2mm",
-                "nsd_3mm",
-                "absent_fp",
-                "infer_s",
-                *(f"dice_{name}" for _, name in fg_items),
-            ]
-            vis_rows: list[tuple[float, list[Any]]] = []
-            for entry in visual_case_entries:
-                ct_u8 = normalize_slice_to_uint8(entry["ct_2d"])
-                gt_u8 = np.clip(entry["gt_2d"], 0, 255).astype(np.uint8)
-                pred_u8 = np.clip(entry["pred_2d"], 0, 255).astype(np.uint8)
-                err_rgb = render_error_map_rgb(ct_u8, gt_u8, pred_u8)
-                per_org = entry.get("per_class_dice", {})
-                row = [
-                    str(entry["case_id"]),
-                    str(entry.get("rank_tag", "")),
-                    str(entry.get("plane", "axial")),
-                    int(entry.get("slice_idx", 0)),
-                    wandb.Image(ct_u8),
-                    build_wandb_mask_image(ct_u8, class_set, true_mask=gt_u8),
-                    build_wandb_mask_image(ct_u8, class_set, pred_mask=pred_u8),
-                    wandb.Image(err_rgb),
-                    entry.get("mean_dice"),
-                    entry.get("nsd_2mm"),
-                    entry.get("nsd_3mm"),
-                    entry.get("absent_fp"),
-                    entry.get("infer_s"),
-                    *(per_org.get(name) for _, name in fg_items),
-                ]
-                sort_val = float(entry["mean_dice"]) if entry.get("mean_dice") is not None else 2.0
-                vis_rows.append((sort_val, row))
-            vis_rows.sort(key=lambda item: item[0])
-            log_payload["test/predictions_table"] = wandb.Table(
-                columns=vis_cols,
-                data=[row for _, row in vis_rows],
-            )
-
-        run.log(log_payload)
-        return True
-    finally:
-        if owns_run:
-            run.finish(exit_code=0)
-
-
 __all__ = [
     "ERROR_CONF_COLOR",
     "ERROR_FN_COLOR",
@@ -420,7 +259,6 @@ __all__ = [
     "build_wandb_predictions_table",
     "compute_slice_metrics",
     "extract_orthogonal_slice",
-    "log_test_eval_to_wandb",
     "log_wandb_checkpoint_artifact",
     "normalize_slice_to_uint8",
     "render_error_map_rgb",

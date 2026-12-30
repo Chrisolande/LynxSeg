@@ -7,8 +7,6 @@ Optimized for variable patient crop shapes on NVIDIA GPUs:
 - Preserves torch.compile entry points when forward_features methods are compiled.
 """
 
-from __future__ import annotations
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F

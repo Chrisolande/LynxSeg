@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import gzip
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -46,11 +44,6 @@ class VolumeGeometry:
         sx, sy, sz = self.ras_spacing_xyz
         return (sz, sy, sx)
 
-    @property
-    def orig_spacing_zyx(self) -> tuple[float, float, float]:
-        sx, sy, sz = self.orig_spacing_xyz
-        return (sz, sy, sx)
-
 
 @dataclass
 class VolumeData:
@@ -58,10 +51,6 @@ class VolumeData:
 
     array: np.ndarray
     geometry: VolumeGeometry
-
-    @property
-    def spacing_xyz(self) -> tuple[float, float, float]:
-        return self.geometry.ras_spacing_xyz
 
     @property
     def spacing_zyx(self) -> tuple[float, float, float]:
@@ -217,27 +206,32 @@ def load_nifti_image(path: Path) -> nib.Nifti1Image:
     return nib.load(str(path))
 
 
-def read_nifti(path: Path, dtype: np.dtype | None = np.float32) -> VolumeData:
+def read_nifti_array_xyz(path: Path, target_dtype: np.dtype | None = None) -> tuple[np.ndarray, np.ndarray, object]:
+    """Load a NIfTI image in native (X, Y, Z) avoiding float32 upcasting when unscaled."""
     img = load_nifti_image(path)
     dataobj = img.dataobj
     slope = getattr(dataobj, "slope", 1.0)
     inter = getattr(dataobj, "inter", 0.0)
     no_scaling = (slope is None or slope == 1.0) and (inter is None or inter == 0.0)
-    target_dtype = np.dtype(dtype) if dtype is not None else np.dtype(np.float32)
     if no_scaling and hasattr(dataobj, "get_unscaled"):
         raw = np.asarray(dataobj.get_unscaled())
-        if raw.ndim == 4 and raw.shape[-1] == 1:
-            raw = raw[..., 0]
-        data_xyz = raw.astype(target_dtype, copy=False)
     else:
-        data_xyz = np.asarray(img.get_fdata(dtype=np.float32), dtype=target_dtype)
-        if data_xyz.ndim == 4 and data_xyz.shape[-1] == 1:
-            data_xyz = data_xyz[..., 0]
+        raw = np.asarray(img.get_fdata(dtype=np.float32))
+    if raw.ndim == 4 and raw.shape[-1] == 1:
+        raw = raw[..., 0]
+    if target_dtype is not None:
+        raw = raw.astype(target_dtype, copy=False)
+    return raw, np.asarray(img.affine, dtype=np.float64), img.header
+
+
+def read_nifti(path: Path, dtype: np.dtype | None = np.float32) -> VolumeData:
+    target_dtype = np.dtype(dtype) if dtype is not None else np.dtype(np.float32)
+    data_xyz, affine_ras, header = read_nifti_array_xyz(path, target_dtype=target_dtype)
     return reorient_to_ras(
         data_xyz=data_xyz,
-        affine_ras=np.asarray(img.affine, dtype=np.float64),
+        affine_ras=affine_ras,
         source_format="nifti",
-        nifti_header=img.header.copy(),
+        nifti_header=header.copy(),
         dtype=target_dtype,
     )
 
