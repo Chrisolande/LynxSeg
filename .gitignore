@@ -16,3 +16,4 @@ scripts/.kaggle_proxy_url
 *.safetensors
 *.DS_Store
 /papers/
+/knowledge/
