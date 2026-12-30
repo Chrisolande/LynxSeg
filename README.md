@@ -2,7 +2,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.12%2B-3776ab?logo=python&logoColor=white)
 ![PyTorch](https://img.shields.io/badge/PyTorch-2.0%2B-ee4c2c?logo=pytorch&logoColor=white)
-![W&B](https://img.shields.io/badge/Tracking-Weights_%26_Biases-ffbe00?logo=weightsandbiases&logoColor=black)
+[![W&B Report](https://img.shields.io/badge/W%26B-Report-ffbe00?logo=weightsandbiases&logoColor=black)](https://forge.coreweave.com/wandb/olandechris-/lynxseg/reports/LynxSeg-Multi-anatomy-Segmentation-Study--VmlldzoxODQ4OTU4MQ?accessToken=n4s45g8y0ci26osiwqo8omg5mwhpfkf8p2en2gyylszyi36b998mqti38cu25csg)
 ![License](https://img.shields.io/badge/License-MIT-22c55e)
 
 Compact, T4-Tensor-Core-native 3D CT segmentation (`LynxSeg3D`, `12.03M` params) with Feature-Ring Streaming Inference, Organ-Presence False-Positive Gating, and Progressive Patch Scaling (PGPS) for **TotalSegmentator v3.0.0** tasks (`abdomen14`, `thorax7`, `spine26`).
@@ -166,6 +166,8 @@ pytest -v
 ```
 
 ## 7. Weights & Biases Integration
+
+**Full Report:** [LynxSeg Multi-anatomy Segmentation Study](https://forge.coreweave.com/wandb/olandechris-/lynxseg/reports/LynxSeg-Multi-anatomy-Segmentation-Study--VmlldzoxODQ4OTU4MQ?accessToken=n4s45g8y0ci26osiwqo8omg5mwhpfkf8p2en2gyylszyi36b998mqti38cu25csg)
 
 Each training run logs validation curves (`val/loss`, `val/ce`, `val/dice`, `val/mean_dice`), a sortable 3-plane `val/predictions_table` (`raw_ct`, interactive `ground_truth` and `prediction` masks, RGB `error_map` with FN=red, FP=cyan, class confusion=amber), held-out test tables (`test/per_structure_table`, `test/per_case_table`, `test/predictions_table`), and a final model artifact (`lynxseg-<task>:best,final`):
 
