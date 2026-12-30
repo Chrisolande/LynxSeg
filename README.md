@@ -1,118 +1,50 @@
-# LynxSeg
+<h1 align="center">LynxSeg</h1>
 
-![Python](https://img.shields.io/badge/Python-3.12%2B-3776ab?logo=python&logoColor=white)
-![PyTorch](https://img.shields.io/badge/PyTorch-2.0%2B-ee4c2c?logo=pytorch&logoColor=white)
-[![W&B Report](https://img.shields.io/badge/W%26B-Report-ffbe00?logo=weightsandbiases&logoColor=black)](https://forge.coreweave.com/wandb/olandechris-/lynxseg/reports/LynxSeg-Multi-anatomy-Segmentation-Study--VmlldzoxODQ4OTU4MQ?accessToken=n4s45g8y0ci26osiwqo8omg5mwhpfkf8p2en2gyylszyi36b998mqti38cu25csg)
-![License](https://img.shields.io/badge/License-MIT-22c55e)
+<p align="center">
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.12%2B-3776ab?logo=python&logoColor=white" alt="Python"></a>
+  <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/PyTorch-2.0%2B-ee4c2c?logo=pytorch&logoColor=white" alt="PyTorch"></a>
+  <a href="https://huggingface.co/ChrisOlande/lynxseg-ckpts"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20models-ChrisOlande%2Flynxseg--ckpts-yellow" alt="Hugging Face Models"></a>
+  <a href="https://forge.coreweave.com/wandb/olandechris-/lynxseg/reports/LynxSeg-Multi-anatomy-Segmentation-Study--VmlldzoxODQ4OTU4MQ?accessToken=n4s45g8y0ci26osiwqo8omg5mwhpfkf8p2en2gyylszyi36b998mqti38cu25csg"><img src="https://img.shields.io/badge/W%26B-Report-ffbe00?logo=weightsandbiases&logoColor=black" alt="W&B Report"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e" alt="License"></a>
+</p>
 
-Compact, T4-Tensor-Core-native 3D CT segmentation (`LynxSeg3D`, `12.03M` params) with Feature-Ring Streaming Inference, Organ-Presence False-Positive Gating, and Progressive Patch Scaling (PGPS) for **TotalSegmentator v3.0.0** tasks (`abdomen14`, `thorax7`, `spine26`).
+<p align="center"><img src="assets/lynxseg_scoreboard.png" alt="LynxSeg3D 3-model evaluation across abdomen14, thorax7, and spine26" width="100%"></p>
 
-![LynxSeg3D 3-Model Evaluation](assets/lynxseg_scoreboard.png)
+Compact, T4-Tensor-Core-native 3D CT segmentation models (`LynxSeg3D`, `12.03M` params) and a GPU-resident streaming inference library for **TotalSegmentator v3.0.0**. No TotalSegmentator or nnU-Net installation needed at inference time.
 
-## 1. Project Overview
-
-LynxSeg provides three specialist 3D segmentation models trained on free Kaggle 2×T4 GPUs in **19.0 hours total**, evaluated on the official **109 held-out TotalSegmentator v3.0.0 test scans** per task:
-
-| Task | Evaluated Structures | Raw Dice | Gated Dice (`0.5`) | NSD @ 2mm | NSD @ 3mm | Absent FPs (Raw → Gate) | Train Time (2×T4) | Infer (T4) |
+| Model | Structures | Dice (raw) | Dice (gated `0.5`) | NSD 2 mm | NSD 3 mm | Absent FPs | Train (2×T4) | Infer (T4) |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`abdomen14`** ([json](outputs/lynxseg_abdomen14_test_eval_109.json)) | 14 | `0.8713` | **`0.8779`** | `0.8941` | `0.9357` | `18 → 6` | `9.5h` | n/a |
 | **`thorax7`** ([json](outputs/lynxseg_thorax7_test_eval_109.json)) | 7 | `0.9035` | **`0.9253`** | `0.9051` | `0.9447` | `17 → 3` | `3.5h` | `1.81 s/scan` |
-| **`spine26`** ([json](outputs/lynxseg_spine26_test_eval_109.json)) | 25 (`L6` excluded) | `0.8803` | **`0.8819`** | `0.9194` | `0.9359` | `36 → 11` | `6.0h` | `1.75 s/scan` |
-| **3-Task Macro Avg** | **46** | `0.8850` | **`0.8950`** | `0.9062` | `0.9388` | **`71 → 20` (-72%)** | **`19.0h` total** | **`~1.8 s/scan`** |
+| **`spine26`** ([json](outputs/lynxseg_spine26_test_eval_109.json)) | 25\* | `0.8803` | **`0.8819`** | `0.9194` | `0.9359` | `36 → 11` | `6.0h` | `1.75 s/scan` |
+| **3-Task Macro Avg** | **46** | `0.8850` | **`0.8950`** | `0.9062` | `0.9388` | **`71 → 20` (-72%)** | **`19.0h`** | **`~1.8 s/scan`** |
 
-`vertebrae_L6` is excluded from the `spine26` macro mean because it appears in only 1 official test scan. Model presets: `base_d` (`12.03M`), `base` (`7.76M`), and `nano` (`3.76M`).
+All scores are on the official **109 held-out TotalSegmentator v3.0.0 test scans** per task. \* `vertebrae_L6` is excluded from the `spine26` macro mean because it appears in only 1 official test scan. Available presets: `base_d` (`12.03M`), `base` (`7.76M`), and `nano` (`3.76M`).
 
-![Per-Structure Test Dice](assets/lynxseg_per_structure.png)
-
-## 2. Core Architectural Features
-
-- **Tensor-Core-native 3D backbone (`LynxSeg3D`):** Dense `FastResBlock3D` encoder-decoder `(16, 32, 80, 160)` with Global Response Normalization (`GRN3D`) on coarse stages and a coprime dilated `12 mm` bottleneck trunk `d = (1, 2, 3, 5, 3, 2, 1)` for long-range multi-organ and multi-vertebra context.
-- **Feature-Ring Streaming Inference (`lynxseg/inference/feature_ring.py`):** Maintains a `wd + 1` Z-ring feature buffer, defers the `1×1×1` classification projection, and streams slices directly into online trilinear resampling + argmax. Keeps peak VRAM flat (`~3.14–4.17 GiB` on T4) regardless of scan length or class count.
-- **Organ-Presence False-Positive Gating:** Auxiliary presence head trained jointly with the segmentation head; at inference time, classes whose scan-level max probability falls below `0.5` are suppressed, cutting absent-organ false positives by **72%** (`71 → 20`).
-- **Progressive Patch Scaling (PGPS):** Fast Phase 1 warm-up (`96³`, `bs=4`) transitioning into high-context Phase 2 (`128³`, `bs=2`).
-- **High-throughput NIfTI data pipeline (`scripts/pull_totalseg_v3.py`):** Intel ISA-L fast gzip decompression (`isal.igzip`), native `uint8` mask loading, empty-mask short-circuiting, single-pass RAS reorientation, and memory-mapped `.npy` volumes with precomputed foreground sampling coordinates (`fg_coords.npz`).
-
-### Key Engineering Findings
-- **FP16 reduction overflow fix (`d4f5821`):** Replaced `torch.bmm` inside region-loss denominators with explicit FP32 summation. Under FP16 autocast, large organs (`>65,504` voxels) silently overflowed to `inf`; fixing it dropped `thorax7` `val_dice_loss` from `~0.61` to `0.2043`.
-- **Early Phase 2 (`128³`) switch on `spine26`:** Warm-started `spine26` saturated `96³` (`144 mm`) crops around `2.0h` (`val_mean_dice = 0.9440`, then drifting to `0.9277` with lumbar level-ID flips). Switching directly to `128³` (`192 mm`) lifted `val_mean_dice` to **`0.9655`** and reduced lumbar `conf_px` from `1,038` to `2` pixels.
-
-## 3. Project Structure
-
-```text
-LynxSeg/
-├── configs/
-│   └── tasks.yaml                 # Task specs, label maps, TotalSegmentator IDs
-├── lynxseg/
-│   ├── models/                    # blocks.py, lynxseg.py, checkpoint.py
-│   ├── losses/                    # focal.py, cldice.py, composite.py
-│   ├── inference/                 # preprocess.py, sliding_window.py, resample.py, feature_ring.py, pipeline.py
-│   ├── augment.py                 # GPU 3D spatial & FOV augmentations
-│   ├── io_utils.py                # NIfTI / DICOM / NRRD / MHA I/O with ISA-L gzip
-│   ├── postprocess.py             # Connected-component & presence gating helpers
-│   ├── registry.py                # Model packaging (safetensors + model.json)
-│   └── cli.py                     # lynxseg CLI entrypoint
-├── training/
-│   ├── config.py                  # TrainConfig dataclass
-│   ├── tasks.py                   # TaskSpec YAML schema & split discovery
-│   ├── io.py                      # Volume/label loading & intensity stats
-│   ├── dataset.py                 # Memory-mapped patch dataset & DataLoader
-│   ├── scheduler.py               # AdamW, wall-clock warmup-cosine LR & EMA
-│   ├── checkpoint.py              # Atomic checkpointing & optional HF sync
-│   ├── eval.py                    # Validation Dice & W&B tracker helpers
-│   ├── wandb_utils.py             # 3-plane error-map tables & artifact logging
-│   └── train.py                   # DDP + AMP + EMA + PGPS training loop
-├── scripts/
-│   ├── pull_totalseg_v3.py        # Download & stream-pack TotalSegmentator v3.0.0
-│   ├── eval_metrics.py            # Dice and multi-tolerance NSD evaluation
-│   └── export_package.py          # Export checkpoint to safetensors + model.json
-├── outputs/                       # Official 109-scan held-out test evaluation JSONs
-└── assets/                        # Presentation figures
-```
-
-## 4. Mathematical Formulations
-
-### Asymmetric Unified Focal Loss
-Given predicted class probabilities $p_c$, ground-truth indicator $y_c \in \{0,1\}$, asymmetry weight $\delta = 0.6$, and focusing parameter $\gamma = 0.5$ (`lynxseg/losses/focal.py`):
-
-$$\mathcal{L}_{\text{CE}}^{\text{asym}} = \frac{1}{N} \sum_{i} w_i \left(-\log p_{i, y_i}\right), \qquad w_i = \begin{cases} (1 - \delta)(1 - p_{i, y_i})^{\gamma} & y_i = 0 \\ \delta & y_i > 0 \end{cases}$$
-
-For each foreground class $c \ge 1$ present in the batch, the modified Tversky index and region loss are computed in FP32 to prevent FP16 summation overflow:
-
-$$\text{mTI}_c = \frac{\text{TP}_c + \epsilon}{\text{TP}_c + \delta\,\text{FP}_c + (1 - \delta)\,\text{FN}_c + \epsilon}, \qquad \mathcal{L}_{\text{Tversky}} = \frac{1}{|\mathcal{C}_{\text{present}}|} \sum_{c \in \mathcal{C}_{\text{present}}} (1 - \text{mTI}_c)^{1 - \gamma}$$
-
-$$\mathcal{L}_{\text{UF}} = \lambda\,\mathcal{L}_{\text{CE}}^{\text{asym}} + (1 - \lambda)\,\mathcal{L}_{\text{Tversky}}, \qquad \lambda = 0.5$$
-
-### Composite Multi-Scale Objective
-The full training loss (`lynxseg/losses/composite.py`) combines deep supervision with normalized weights $w_s \propto (1.0, 0.5, 0.25, 0.125)$, optional tubular soft-clDice ($\lambda_{\text{cl}} = 0.15$ for `abdomen14` vessels/esophagus and `thorax7` trachea; disabled for `spine26`), and binary cross-entropy on the organ-presence head ($\lambda_{\text{pres}} = 0.20$):
-
-$$\mathcal{L}_{\text{total}} = \sum_{s} w_s\,\mathcal{L}_{\text{UF}}^{(s)} + \lambda_{\text{cl}}\,\mathcal{L}_{\text{clDice}} + \lambda_{\text{pres}}\,\mathcal{L}_{\text{BCE}}^{\text{presence}}$$
-
-## 5. Getting Started
-
-### Installation
+## Install
 
 ```bash
 pip install -e .
 ```
 
-For training and evaluation:
+For training and evaluation scripts:
 
 ```bash
 pip install -e ".[dev]"
 ```
 
-### Environment Variables (Optional)
+## Use
 
-Only needed if you log training runs to Weights & Biases or push checkpoints to a private Hugging Face Hub repository:
+### Python
 
-```bash
-export WANDB_API_KEY=<your-wandb-key>
-export HF_TOKEN=<your-hf-token>
+```python
+import lynxseg
+
+model = lynxseg.load("abdomen14", device="auto")
+lynxseg.predict("input_ct.nii.gz", model=model, output_path="segmentation.nii.gz")
 ```
 
-## 6. Usage & Workflows
-
-### CLI Inference
+### CLI
 
 ```bash
 lynxseg list-models
@@ -120,28 +52,31 @@ lynxseg info abdomen14
 lynxseg predict -i input_ct.nii.gz -o segmentation.nii.gz -m abdomen14
 ```
 
-### Python API
+Reads NIfTI (`.nii`/`.nii.gz`), DICOM series directories, NRRD, and MHA/MHD in any orientation or spacing, and writes predictions back in the original input grid. Optional flags: `--ts-labels` (TotalSegmentator IDs), `--split-files` (one binary mask per structure), `--no-postprocess`.
 
-```python
-import lynxseg
+## Per-Structure Performance
 
-model = lynxseg.load("abdomen14", device="auto")
-written_paths = lynxseg.predict(
-    source="input_ct.nii.gz",
-    model=model,
-    output_path="segmentation.nii.gz",
-)
-```
+<p align="center"><img src="assets/lynxseg_per_structure.png" alt="Per-structure held-out test Dice for abdomen14, thorax7, and spine26" width="100%"></p>
 
-### Data Preparation
+### What makes it fast and small
+- **Feature-ring streaming inference:** maintains a `wd + 1` Z-ring feature buffer, defers the `1×1×1` classification head, and streams slices directly into online trilinear resampling + argmax — keeping peak VRAM flat (`~3.14–4.17 GiB` on T4) regardless of scan length or class count.
+- **Organ-presence gating:** an auxiliary presence head suppresses classes whose scan-level max probability falls below `0.5`, cutting absent-organ false positives by **72%** (`71 → 20`).
+- **Progressive Patch Scaling (PGPS):** trains Phase 1 on `96³` (`bs=4`) crops before switching to `128³` (`bs=2`) for full anatomical context.
+- **Tensor-Core-native backbone:** 4-stage `FastResBlock3D` encoder-decoder `(16, 32, 80, 160)` with `GRN3D` on coarse stages and a coprime dilated bottleneck trunk `d = (1, 2, 3, 5, 3, 2, 1)`.
+
+### Notable training findings
+- **FP16 reduction overflow fix (`d4f5821`):** replacing `torch.bmm` in region-loss denominators with FP32 summation prevented silent `inf` overflow on organs `>65,504` voxels under FP16 AMP, dropping `thorax7` `val_dice_loss` from `~0.61` to `0.2043`.
+- **Early Phase 2 switch on `spine26`:** `96³` (`144 mm`) crops saturated around `2.0h` (`val_mean_dice = 0.9440`, drifting to `0.9277` with lumbar level-ID flips). Switching directly to `128³` (`192 mm`) lifted `val_mean_dice` to **`0.9655`** and cut lumbar `conf_px` from `1,038` to `2` pixels.
+
+## Reproducing Data, Training & Evaluation
+
+Environment variables (`WANDB_API_KEY`, `HF_TOKEN`) are **optional** and only needed when logging to W&B or pushing private checkpoints.
 
 ```bash
+# 1. Download and stream-pack TotalSegmentator v3.0.0 directly to .npy
 python3 -m scripts.pull_totalseg_v3 --task spine26 --workers 4
-```
 
-### Training (2×GPU DDP + FP16 + PGPS)
-
-```bash
+# 2. Train (2xGPU DDP + FP16 + PGPS)
 python3 -m accelerate.commands.launch --num_processes=2 --mixed_precision=fp16 \
   -m training.train \
   --data-root /path/to/packed_spine26 \
@@ -149,19 +84,14 @@ python3 -m accelerate.commands.launch --num_processes=2 --mixed_precision=fp16 \
   --task spine26 --model-arch lynxseg_base_d \
   --budget-hours 6.0 --phase1-patch-size 96 96 96 --phase1-batch-size 4 --phase1-fraction 0.6 \
   --batch-size 2 --initial-lr 0.0015 --ema-decay 0.999 --compile-model --wandb-project lynxseg
-```
 
-### Evaluation
-
-```bash
+# 3. Evaluate Dice & multi-tolerance NSD
 python3 -m scripts.eval_metrics --pred-dir /path/to/preds --data-root /path/to/data --task spine26
 ```
 
-## 7. Weights & Biases Integration
+## Weights & Biases
 
-**Full Report:** [LynxSeg Multi-anatomy Segmentation Study](https://forge.coreweave.com/wandb/olandechris-/lynxseg/reports/LynxSeg-Multi-anatomy-Segmentation-Study--VmlldzoxODQ4OTU4MQ?accessToken=n4s45g8y0ci26osiwqo8omg5mwhpfkf8p2en2gyylszyi36b998mqti38cu25csg)
-
-Each training run logs validation curves (`val/loss`, `val/ce`, `val/dice`, `val/mean_dice`), a sortable 3-plane `val/predictions_table` (`raw_ct`, interactive `ground_truth` and `prediction` masks, RGB `error_map` with FN=red, FP=cyan, class confusion=amber), held-out test tables (`test/per_structure_table`, `test/per_case_table`, `test/predictions_table`), and a final model artifact (`lynxseg-<task>:best,final`):
+**Full study & qualitative tables:** [LynxSeg Multi-anatomy Segmentation Study](https://forge.coreweave.com/wandb/olandechris-/lynxseg/reports/LynxSeg-Multi-anatomy-Segmentation-Study--VmlldzoxODQ4OTU4MQ?accessToken=n4s45g8y0ci26osiwqo8omg5mwhpfkf8p2en2gyylszyi36b998mqti38cu25csg)
 
 | Task | W&B Run | Best `val_mean_dice` | Checkpoints |
 | --- | --- | :---: | --- |
@@ -169,6 +99,8 @@ Each training run logs validation curves (`val/loss`, `val/ce`, `val/dice`, `val
 | **`thorax7`** | [`j804eysf`](https://wandb.ai/olandechris-/lynxseg/runs/j804eysf) | `0.9741` | `ChrisOlande/lynxseg-ckpts/thorax7` |
 | **`spine26`** | [`rlguxc5l`](https://wandb.ai/olandechris-/lynxseg/runs/rlguxc5l) | `0.9655` | `ChrisOlande/lynxseg-ckpts/spine26` |
 
-## 8. License
+## License & Attribution
 
-Released under the [MIT License](LICENSE). Dataset (`TotalSegmentator v3.0.0`) is subject to its own CC BY 4.0 license terms.
+Code and weights are released under the [MIT License](LICENSE). Training data comes from [TotalSegmentator v3.0.0](https://zenodo.org/records/22688904) (CC BY 4.0).
+
+*LynxSeg is intended for research and exploratory use only. It is not a certified medical device and should not be used for primary clinical diagnosis.*
