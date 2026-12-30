@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate presentation-ready PNG figures from the official 109-scan LynxSeg evaluation JSONs."""
+"""Generate standalone presentation PNG figures from the official 109-scan LynxSeg evaluation JSONs."""
 
 from __future__ import annotations
 
@@ -9,10 +9,8 @@ from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
-import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CONFIG_PATH = REPO_ROOT / "configs" / "tasks.yaml"
 OUTPUTS_DIR = REPO_ROOT / "outputs"
 ASSETS_DIR = REPO_ROOT / "assets"
 
@@ -21,34 +19,22 @@ PANEL_BG = "#1e293b"
 GRID_COLOR = "#334155"
 TEXT_PRIMARY = "#f8fafc"
 TEXT_MUTED = "#94a3b8"
-COLOR_LYNX = "#38bdf8"
-COLOR_LYNX_ALT = "#22c55e"
-COLOR_PAPER = "#64748b"
+COLOR_DICE = "#38bdf8"
+COLOR_NSD = "#a78bfa"
+COLOR_HOURS = "#22c55e"
 COLOR_RAW = "#f97316"
 COLOR_GATE = "#22c55e"
 
-TRAIN_HOURS_LYNX = {
+TRAIN_HOURS = {
     "abdomen14": 9.5,
     "thorax7": 3.5,
     "spine26": 6.0,
-}
-
-TRAIN_HOURS_PAPER = {
-    "abdomen14": 36.8,
-    "thorax7": 19.5,
-    "spine26": 15.3,
 }
 
 
 def load_eval_json(task_name: str) -> dict[str, Any]:
     path = OUTPUTS_DIR / f"lynxseg_{task_name}_test_eval_109.json"
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-def load_benchmarks() -> dict[str, dict[str, Any]]:
-    data = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
-    tasks = data.get("tasks", {})
-    return {name: dict(spec.get("benchmarks", {})) for name, spec in tasks.items()}
 
 
 def style_axis(ax: plt.Axes, title: str, ylabel: str | None = None) -> None:
@@ -71,26 +57,24 @@ def extract_absent_fp(payload: dict[str, Any]) -> tuple[int, int]:
     return int(raw_fp), int(gate_fp)
 
 
-def build_scoreboard_figure(evals: dict[str, dict[str, Any]], benchmarks: dict[str, dict[str, Any]]) -> Path:
+def build_scoreboard_figure(evals: dict[str, dict[str, Any]]) -> Path:
     tasks = ["abdomen14", "thorax7", "spine26"]
     labels = ["abdomen14\n(14 org)", "thorax7\n(7 org)", "spine26\n(25 eval)", "3-Task\nMacro Avg"]
     x = np.arange(len(labels))
     width = 0.36
 
-    lynx_dice = [float(evals[t]["gate"]["overall"]["dice"]) for t in tasks]
-    paper_dice = [float(benchmarks[t]["dice"]) for t in tasks]
-    lynx_dice.append(float(np.mean(lynx_dice)))
-    paper_dice.append(float(np.mean(paper_dice)))
+    raw_dice = [float(evals[t]["raw"]["overall"]["dice"]) for t in tasks]
+    gate_dice = [float(evals[t]["gate"]["overall"]["dice"]) for t in tasks]
+    raw_dice.append(float(np.mean(raw_dice)))
+    gate_dice.append(float(np.mean(gate_dice)))
 
-    lynx_nsd2 = [float(evals[t]["gate"]["overall"]["nsd_2mm"]) for t in tasks]
-    paper_nsd2 = [float(benchmarks[t]["nsd_2mm"]) for t in tasks]
-    lynx_nsd2.append(float(np.mean(lynx_nsd2)))
-    paper_nsd2.append(float(np.mean(paper_nsd2)))
+    nsd2 = [float(evals[t]["gate"]["overall"]["nsd_2mm"]) for t in tasks]
+    nsd3 = [float(evals[t]["gate"]["overall"]["nsd_3mm"]) for t in tasks]
+    nsd2.append(float(np.mean(nsd2)))
+    nsd3.append(float(np.mean(nsd3)))
 
-    lynx_hrs = [TRAIN_HOURS_LYNX[t] for t in tasks]
-    paper_hrs = [TRAIN_HOURS_PAPER[t] for t in tasks]
-    lynx_hrs.append(sum(lynx_hrs))
-    paper_hrs.append(sum(paper_hrs))
+    hrs = [TRAIN_HOURS[t] for t in tasks]
+    hrs.append(sum(hrs))
 
     raw_fps = [extract_absent_fp(evals[t])[0] for t in tasks]
     gate_fps = [extract_absent_fp(evals[t])[1] for t in tasks]
@@ -103,7 +87,7 @@ def build_scoreboard_figure(evals: dict[str, dict[str, Any]], benchmarks: dict[s
     fig.text(
         0.07,
         0.935,
-        "LynxSeg3D (12.03M) vs. Published Paper Baseline: TotalSegmentator v3.0.0",
+        "LynxSeg3D (12.03M): 3-Model Evaluation on TotalSegmentator v3.0.0",
         color=TEXT_PRIMARY,
         fontsize=17,
         fontweight="bold",
@@ -111,82 +95,46 @@ def build_scoreboard_figure(evals: dict[str, dict[str, Any]], benchmarks: dict[s
     fig.text(
         0.07,
         0.895,
-        "109 held-out test scans per task  •  3.77× less training time (19.0h free Kaggle 2×T4 vs. 71.6h RTX 4070)  •  -72% absent-organ FPs",
+        "109 held-out test scans per task  |  19.0h total training on Kaggle 2xT4  |  -72% absent-organ FPs with presence gating",
         color=TEXT_MUTED,
         fontsize=11,
     )
 
-    # Panel A: Dice
+    # Panel A: Dice (Raw vs Gated)
     ax = axes[0, 0]
-    style_axis(ax, "A. Test Dice Score (higher is better)", "Dice")
-    b1 = ax.bar(x - width / 2, lynx_dice, width, color=COLOR_LYNX, label="LynxSeg (gated 0.5)")
-    b2 = ax.bar(x + width / 2, paper_dice, width, color=COLOR_PAPER, label="Paper baseline")
+    style_axis(ax, "A. Test Dice Score (Raw vs. Gated 0.5)", "Dice")
+    b1 = ax.bar(x - width / 2, raw_dice, width, color="#64748b", label="Raw (no gate)")
+    b2 = ax.bar(x + width / 2, gate_dice, width, color=COLOR_DICE, label="Presence Gate (0.5)")
     ax.set_ylim(0.82, 0.965)
     ax.set_xticks(x, labels)
-    for rect, lv, pv in zip(b1, lynx_dice, paper_dice):
-        delta = lv - pv
-        col = COLOR_LYNX_ALT if delta >= 0 else "#f8fafc"
-        ax.text(
-            rect.get_x() + rect.get_width() / 2,
-            lv + 0.003,
-            f"{lv:.3f}\n({delta:+.3f})",
-            ha="center",
-            va="bottom",
-            fontsize=8.2,
-            fontweight="bold",
-            color=col,
-        )
-    for rect, pv in zip(b2, paper_dice):
-        ax.text(rect.get_x() + rect.get_width() / 2, pv + 0.003, f"{pv:.3f}", ha="center", va="bottom", fontsize=8.0, color=TEXT_MUTED)
+    for rect, rv in zip(b1, raw_dice):
+        ax.text(rect.get_x() + rect.get_width() / 2, rv + 0.003, f"{rv:.3f}", ha="center", va="bottom", fontsize=8.0, color=TEXT_MUTED)
+    for rect, gv in zip(b2, gate_dice):
+        ax.text(rect.get_x() + rect.get_width() / 2, gv + 0.003, f"{gv:.3f}", ha="center", va="bottom", fontsize=8.5, fontweight="bold", color=COLOR_DICE)
     ax.legend(facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_PRIMARY, fontsize=8.8, loc="upper right")
 
-    # Panel B: NSD 2mm
+    # Panel B: Boundary NSD (2mm vs 3mm)
     ax = axes[0, 1]
-    style_axis(ax, "B. Boundary Accuracy: NSD @ 2mm (higher is better)", "NSD 2mm")
-    b1 = ax.bar(x - width / 2, lynx_nsd2, width, color=COLOR_LYNX, label="LynxSeg (gated 0.5)")
-    b2 = ax.bar(x + width / 2, paper_nsd2, width, color=COLOR_PAPER, label="Paper baseline")
-    ax.set_ylim(0.84, 0.965)
+    style_axis(ax, "B. Boundary Accuracy: NSD @ 2mm and 3mm", "NSD")
+    b1 = ax.bar(x - width / 2, nsd2, width, color=COLOR_NSD, label="NSD @ 2mm")
+    b2 = ax.bar(x + width / 2, nsd3, width, color=COLOR_HOURS, label="NSD @ 3mm")
+    ax.set_ylim(0.85, 0.985)
     ax.set_xticks(x, labels)
-    for rect, lv, pv in zip(b1, lynx_nsd2, paper_nsd2):
-        delta = lv - pv
-        col = COLOR_LYNX_ALT if delta >= 0 else "#f8fafc"
-        ax.text(
-            rect.get_x() + rect.get_width() / 2,
-            lv + 0.0025,
-            f"{lv:.3f}\n({delta:+.3f})",
-            ha="center",
-            va="bottom",
-            fontsize=8.2,
-            fontweight="bold",
-            color=col,
-        )
-    for rect, pv in zip(b2, paper_nsd2):
-        ax.text(rect.get_x() + rect.get_width() / 2, pv + 0.0025, f"{pv:.3f}", ha="center", va="bottom", fontsize=8.0, color=TEXT_MUTED)
-    ax.legend(facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_PRIMARY, fontsize=8.8, loc="upper left")
+    for rect, v in zip(b1, nsd2):
+        ax.text(rect.get_x() + rect.get_width() / 2, v + 0.003, f"{v:.3f}", ha="center", va="bottom", fontsize=8.2, fontweight="bold", color=COLOR_NSD)
+    for rect, v in zip(b2, nsd3):
+        ax.text(rect.get_x() + rect.get_width() / 2, v + 0.003, f"{v:.3f}", ha="center", va="bottom", fontsize=8.2, fontweight="bold", color=COLOR_HOURS)
+    ax.legend(facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_PRIMARY, fontsize=8.8, loc="lower right")
 
     # Panel C: Training time
     ax = axes[1, 0]
     hr_labels = ["abdomen14", "thorax7", "spine26", "Total"]
-    style_axis(ax, "C. Training Wall-Clock Time (lower is better)", "Hours")
-    b1 = ax.bar(x - width / 2, lynx_hrs, width, color=COLOR_LYNX_ALT, label="LynxSeg (Kaggle 2×T4)")
-    b2 = ax.bar(x + width / 2, paper_hrs, width, color=COLOR_PAPER, label="Paper (RTX 4070)")
-    ax.set_ylim(0, 86)
+    style_axis(ax, "C. Training Wall-Clock Time (Kaggle 2xT4)", "Hours")
+    bars = ax.bar(x, hrs, width=0.52, color=COLOR_HOURS, label="Training hours")
+    ax.set_ylim(0, 23.5)
     ax.set_xticks(x, hr_labels)
-    for rect, lv, pv in zip(b1, lynx_hrs, paper_hrs):
-        speedup = pv / max(lv, 1e-6)
-        ax.text(
-            rect.get_x() + rect.get_width() / 2,
-            lv + 1.5,
-            f"{lv:.1f}h\n({speedup:.1f}×)",
-            ha="center",
-            va="bottom",
-            fontsize=8.2,
-            fontweight="bold",
-            color=COLOR_LYNX_ALT,
-        )
-    for rect, pv in zip(b2, paper_hrs):
-        ax.text(rect.get_x() + rect.get_width() / 2, pv + 1.5, f"{pv:.1f}h", ha="center", va="bottom", fontsize=8.2, color=TEXT_MUTED)
-    ax.legend(facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_PRIMARY, fontsize=8.8, loc="upper left")
+    for rect, hv in zip(bars, hrs):
+        ax.text(rect.get_x() + rect.get_width() / 2, hv + 0.45, f"{hv:.1f}h", ha="center", va="bottom", fontsize=9.2, fontweight="bold", color=COLOR_HOURS)
 
     # Panel D: Absent-organ FPs
     ax = axes[1, 1]
@@ -209,7 +157,7 @@ def build_scoreboard_figure(evals: dict[str, dict[str, Any]], benchmarks: dict[s
     return out_path
 
 
-def build_per_structure_figure(evals: dict[str, dict[str, Any]], benchmarks: dict[str, dict[str, Any]]) -> Path:
+def build_per_structure_figure(evals: dict[str, dict[str, Any]]) -> Path:
     fig, axes = plt.subplots(
         1,
         3,
@@ -230,7 +178,7 @@ def build_per_structure_figure(evals: dict[str, dict[str, Any]], benchmarks: dic
     fig.text(
         0.04,
         0.90,
-        "Gated (presence_threshold = 0.5) on 109 held-out TotalSegmentator v3.0.0 test scans  •  White diamonds mark published paper per-structure Dice",
+        "Gated (presence_threshold = 0.5) on 109 held-out TotalSegmentator v3.0.0 test scans  |  Dashed line shows task macro mean",
         color=TEXT_MUTED,
         fontsize=10.5,
     )
@@ -244,10 +192,9 @@ def build_per_structure_figure(evals: dict[str, dict[str, Any]], benchmarks: dic
     for ax, (task_name, title) in zip(axes, specs):
         ax.set_facecolor(PANEL_BG)
         per_s = evals[task_name]["gate"]["per_structure"]
-        bench_s = benchmarks[task_name].get("per_structure_dice", {}) or {}
 
         rows = [
-            (name, float(info["dice"]), bench_s.get(name))
+            (name, float(info["dice"]))
             for name, info in per_s.items()
             if info.get("included_in_mean", True) and info.get("dice") is not None
         ]
@@ -255,21 +202,14 @@ def build_per_structure_figure(evals: dict[str, dict[str, Any]], benchmarks: dic
 
         names = [r[0].replace("vertebrae_", "").replace("_", " ") for r in rows]
         vals = [r[1] for r in rows]
-        refs = [r[2] for r in rows]
         y = np.arange(len(rows))
 
-        bar_colors = [
-            COLOR_LYNX_ALT if (ref is not None and val >= ref) else COLOR_LYNX
-            for val, ref in zip(vals, refs)
-        ]
-        ax.barh(y, vals, height=0.68, color=bar_colors, alpha=0.92)
-        for yi, val, ref in zip(y, vals, refs):
-            label_x = max(val, float(ref)) + 0.016 if ref is not None else val + 0.008
-            ax.text(label_x, yi, f"{val:.3f}", va="center", ha="left", fontsize=7.8, color=TEXT_PRIMARY)
-            if ref is not None:
-                ax.scatter([float(ref)], [yi], marker="D", s=26, color="#f8fafc", edgecolor=BG_DARK, linewidth=0.5, zorder=4)
-
         overall_mean = float(evals[task_name]["gate"]["overall"]["dice"])
+        bar_colors = [COLOR_HOURS if val >= overall_mean else COLOR_DICE for val in vals]
+        ax.barh(y, vals, height=0.68, color=bar_colors, alpha=0.92)
+        for yi, val in zip(y, vals):
+            ax.text(val + 0.008, yi, f"{val:.3f}", va="center", ha="left", fontsize=7.8, color=TEXT_PRIMARY)
+
         ax.axvline(overall_mean, color="#fbbf24", linestyle="--", linewidth=1.1, alpha=0.9, label=f"Mean: {overall_mean:.3f}")
         ax.set_xlim(0.55, 1.07)
         ax.set_yticks(y, names, fontsize=8.3, color=TEXT_PRIMARY)
@@ -293,9 +233,8 @@ def build_per_structure_figure(evals: dict[str, dict[str, Any]], benchmarks: dic
 
 def main() -> None:
     evals = {t: load_eval_json(t) for t in ("abdomen14", "thorax7", "spine26")}
-    benchmarks = load_benchmarks()
-    p1 = build_scoreboard_figure(evals, benchmarks)
-    p2 = build_per_structure_figure(evals, benchmarks)
+    p1 = build_scoreboard_figure(evals)
+    p2 = build_per_structure_figure(evals)
     print(f"Generated: {p1}")
     print(f"Generated: {p2}")
 
