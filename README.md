@@ -8,7 +8,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e" alt="License"></a>
 </p>
 
-<p align="center"><img src="assets/lynxseg_scoreboard.png" alt="LynxSeg3D 3-model evaluation across abdomen14, thorax7, and spine26" width="100%"></p>
+<p align="center"><img src="assets/lynxseg_hero.png" alt="LynxSeg3D predictions on CT scan s0505: axial and coronal ground truth vs prediction (Dice 0.9593)" width="100%"></p>
 
 Compact, T4-Tensor-Core-native 3D CT segmentation models (`LynxSeg3D`, `12.03M` params) and a GPU-resident streaming inference library for **TotalSegmentator v3.0.0**. No TotalSegmentator or nnU-Net installation needed at inference time.
 
