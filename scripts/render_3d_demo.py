@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render a 3D marching-cubes turntable GIF/MP4 and multi-view PNG from a segmentation mask."""
+"""Render a 3D marching-cubes turntable GIF and multi-view PNG from a real segmentation mask."""
 
 from __future__ import annotations
 
@@ -48,29 +48,6 @@ def load_mask_zyx(path: Path) -> tuple[np.ndarray, tuple[float, float, float]]:
     return vol.array, vol.spacing_zyx
 
 
-def build_synthetic_spine_phantom(shape: tuple[int, int, int] = (96, 72, 72)) -> tuple[np.ndarray, tuple[float, float, float]]:
-    """Build a lightweight anatomical spine-column phantom solely for pipeline smoke-testing."""
-    zz, yy, xx = np.indices(shape, dtype=np.float32)
-    mask = np.zeros(shape, dtype=np.uint8)
-    num_vertebrae = 6
-    z_centers = np.linspace(14.0, shape[0] - 14.0, num_vertebrae)
-    for idx, zc in enumerate(z_centers, start=1):
-        # Gentle lumbar-thoracic S-curve in anterior-posterior (Y) axis
-        yc = shape[1] * 0.52 + 4.5 * np.sin((idx - 1) * 0.75)
-        xc = shape[2] * 0.50
-        body = (((zz - zc) / 4.2) ** 2 + ((yy - yc) / 8.5) ** 2 + ((xx - xc) / 10.5) ** 2) <= 1.0
-        spinous = (
-            (np.abs(zz - (zc - 1.5)) <= 2.3)
-            & (yy <= yc - 7.5)
-            & (yy >= yc - 18.0)
-            & (np.abs(xx - xc) <= 2.8)
-        )
-        lam_l = (((zz - zc) / 2.6) ** 2 + ((yy - (yc - 7.5)) / 4.0) ** 2 + ((xx - (xc - 8.5)) / 4.0) ** 2) <= 1.0
-        lam_r = (((zz - zc) / 2.6) ** 2 + ((yy - (yc - 7.5)) / 4.0) ** 2 + ((xx - (xc + 8.5)) / 4.0) ** 2) <= 1.0
-        mask[body | spinous | lam_l | lam_r] = idx
-    return mask, (1.5, 1.5, 1.5)
-
-
 def extract_meshes(
     mask_zyx: np.ndarray,
     spacing_zyx: tuple[float, float, float],
@@ -111,7 +88,6 @@ def add_meshes_to_axis(
 
     for cid, verts, faces in meshes:
         color = PALETTE[(cid - 1) % len(PALETTE)]
-        # Map (Z, Y, X) -> Matplotlib (X, Y, Z)
         xyz = verts[:, [2, 1, 0]]
         poly = Poly3DCollection(xyz[faces], alpha=alpha, linewidths=0.05, edgecolor=BG_DARK)
         poly.set_facecolor(color)
@@ -132,12 +108,11 @@ def render_turntable(
     num_frames: int = 36,
     elev: float = 18.0,
     fps: int = 12,
-    dpi: int = 120,
 ) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig = plt.figure(figsize=(6.4, 6.4), facecolor=BG_DARK)
     ax = fig.add_subplot(111, projection="3d", facecolor=BG_DARK)
-    fig.subplots_adjust(left=0.0, right=1.0, top=0.88, bottom=0.02)
+    fig.subplots_adjust(left=0.0, right=1.0, top=0.86, bottom=0.02)
     fig.text(0.5, 0.94, title, ha="center", color="#f8fafc", fontsize=14, fontweight="bold")
     fig.text(0.5, 0.895, subtitle, ha="center", color="#94a3b8", fontsize=9.5)
     add_meshes_to_axis(ax, meshes)
@@ -189,21 +164,18 @@ def render_multiview_snapshot(
 
 @app.command()
 def render(
-    mask_path: Annotated[Path | None, typer.Option("--mask", help="Path to predicted segmentation (.nii.gz or .npy).")] = None,
+    mask_path: Annotated[Path, typer.Option("--mask", help="Path to real patient segmentation (.nii.gz or .npy).")],
     out_gif: Annotated[Path, typer.Option("--out-gif", help="Output turntable GIF path.")] = Path("assets/lynxseg_3d_demo.gif"),
     out_png: Annotated[Path, typer.Option("--out-png", help="Output 4-view static PNG path.")] = Path("assets/lynxseg_3d_multiview.png"),
-    title: Annotated[str, typer.Option("--title", help="Figure title.")] = "LynxSeg3D — 3D Marching-Cubes Reconstruction",
+    title: Annotated[str, typer.Option("--title", help="Figure title.")] = "LynxSeg3D: 3D Marching-Cubes Reconstruction",
     downsample: Annotated[int, typer.Option("--downsample", help="Spatial downsample factor for fast mesh extraction.")] = 2,
     num_frames: Annotated[int, typer.Option("--frames", help="Number of rotation frames in the turntable GIF.")] = 30,
-    demo_phantom: Annotated[bool, typer.Option("--demo-phantom", help="Use a built-in synthetic spine phantom for smoke testing.")] = False,
 ) -> None:
-    """Extract 3D marching-cubes surface meshes and render turntable GIF + 4-view PNG."""
-    if demo_phantom or mask_path is None:
-        mask_zyx, spacing_zyx = build_synthetic_spine_phantom()
-        subtitle = "Synthetic 6-vertebra demo phantom (pass --mask <pred.nii.gz> for real patient CT)"
-    else:
-        mask_zyx, spacing_zyx = load_mask_zyx(mask_path)
-        subtitle = f"Source: {mask_path.name}  •  spacing={tuple(round(s, 2) for s in spacing_zyx)} mm"
+    """Extract 3D marching-cubes surface meshes from a real CT prediction and render GIF + 4-view PNG."""
+    if not mask_path.is_file():
+        raise FileNotFoundError(f"Segmentation mask not found: {mask_path}")
+    mask_zyx, spacing_zyx = load_mask_zyx(mask_path)
+    subtitle = f"Source: {mask_path.name}  |  spacing={tuple(round(s, 2) for s in spacing_zyx)} mm"
 
     meshes = extract_meshes(mask_zyx, spacing_zyx, downsample=downsample)
     if not meshes:

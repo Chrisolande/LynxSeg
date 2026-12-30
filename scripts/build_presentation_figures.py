@@ -103,7 +103,7 @@ def build_scoreboard_figure(evals: dict[str, dict[str, Any]], benchmarks: dict[s
     fig.text(
         0.07,
         0.935,
-        "LynxSeg3D (12.03M) vs. Published Paper Baseline — TotalSegmentator v3.0.0",
+        "LynxSeg3D (12.03M) vs. Published Paper Baseline: TotalSegmentator v3.0.0",
         color=TEXT_PRIMARY,
         fontsize=17,
         fontweight="bold",
@@ -142,7 +142,7 @@ def build_scoreboard_figure(evals: dict[str, dict[str, Any]], benchmarks: dict[s
 
     # Panel B: NSD 2mm
     ax = axes[0, 1]
-    style_axis(ax, "B. Boundary Accuracy — NSD @ 2mm (higher is better)", "NSD 2mm")
+    style_axis(ax, "B. Boundary Accuracy: NSD @ 2mm (higher is better)", "NSD 2mm")
     b1 = ax.bar(x - width / 2, lynx_nsd2, width, color=COLOR_LYNX, label="LynxSeg (gated 0.5)")
     b2 = ax.bar(x + width / 2, paper_nsd2, width, color=COLOR_PAPER, label="Paper baseline")
     ax.set_ylim(0.84, 0.965)
@@ -222,7 +222,7 @@ def build_per_structure_figure(evals: dict[str, dict[str, Any]], benchmarks: dic
     fig.text(
         0.04,
         0.94,
-        "LynxSeg3D — Per-Structure Test Dice Across All 46 Evaluated Structures",
+        "LynxSeg3D Per-Structure Test Dice Across All 46 Evaluated Structures",
         color=TEXT_PRIMARY,
         fontsize=16.5,
         fontweight="bold",

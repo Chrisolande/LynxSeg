@@ -10,7 +10,7 @@ All scores below are evaluated on the official 109-scan held-out TotalSegmentato
 
 | Task | LynxSeg Dice | Paper Dice | Delta | LynxSeg NSD 2mm | Paper NSD 2mm | LynxSeg NSD 3mm | Absent FPs (Raw → Gate) | Train Time (2×T4 vs 4070) | Infer (T4) |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`abdomen14`** ([json](outputs/lynxseg_abdomen14_test_eval_109.json)) | `0.8779` | `0.884` | `-0.0061` | `0.8941` | `0.900` | `0.9357` | `18 → 6` | **`9.5h`** vs `36.8h` | — |
+| **`abdomen14`** ([json](outputs/lynxseg_abdomen14_test_eval_109.json)) | `0.8779` | `0.884` | `-0.0061` | `0.8941` | `0.900` | `0.9357` | `18 → 6` | **`9.5h`** vs `36.8h` | n/a |
 | **`thorax7`** ([json](outputs/lynxseg_thorax7_test_eval_109.json)) | **`0.9253`** | `0.917` | **`+0.0083`** | **`0.9051`** | `0.903` | `0.9447` | `17 → 3` | **`3.5h`** vs `19.5h` | `1.81 s/scan` |
 | **`spine26`** ([json](outputs/lynxseg_spine26_test_eval_109.json)) | `0.8819` | `0.894` | `-0.0121` | `0.9194` | `0.934` | `0.9359` | `36 → 11` | **`6.0h`** vs `15.3h` | `1.75 s/scan` |
 | **3-Task Avg** | **`0.8950`** | `0.8983` | **`-0.0033`** | `0.9062` | `0.9123` | `0.9388` | **`71 → 20` (-72%)** | **`19.0h`** vs `71.6h` (**3.77× faster**) | **`~1.8 s/scan`** |
@@ -28,19 +28,11 @@ Model presets: `base_d` (`12.03M`), `base` (`7.76M`), `nano` (`3.76M`). Feature 
 
 ## 3D Marching-Cubes Demo
 
-`scripts/render_3d_demo.py` extracts smoothed per-structure 3D surface meshes via `skimage.measure.marching_cubes` and renders both a 4-view PNG and a rotating turntable GIF.
+`scripts/render_3d_demo.py` extracts smoothed per-structure 3D surface meshes via `skimage.measure.marching_cubes` from any real patient prediction (`.nii.gz` or `.npy`) and renders both a 4-view PNG and a rotating turntable GIF.
 
 ```bash
-# Render from any real patient prediction (.nii.gz or .npy)
 python scripts/render_3d_demo.py --mask pred_spine26.nii.gz --out-gif assets/spine26_3d.gif --out-png assets/spine26_3d.png
-
-# Smoke-test the 3D mesh pipeline with the built-in phantom
-python scripts/render_3d_demo.py --demo-phantom
 ```
-
-![3D Marching-Cubes Multi-View Demo](assets/lynxseg_3d_multiview.png)
-
-*Note: the preview image above uses `--demo-phantom` (a synthetic 6-vertebra spine phantom to verify the rendering pipeline). Pass `--mask <pred.nii.gz>` on any predicted TotalSegmentator scan to render patient anatomy.*
 
 ## Installation
 
